@@ -32,7 +32,7 @@ views, Electron/Chromium components, or third-party dependencies.
 - **Quick access pinning** from any folder’s context menu or the overflow menu. Pins persist and
   expand the navigation pane.
 - **Navigation pane** — Home, Gallery, Network, collapsible Quick access with expandable folder
-  trees, This PC volumes, and Trash.
+  trees, This PC volumes, and Trash. Rows use the full pane width as the window resizes.
 - **Home** — pinned Quick access cards, a persisted recent-files list, and a storage overview for
   Macintosh HD and mounted volumes with used/free capacity bars.
 - **Gallery** — recursive Pictures scan grouped by year with Quick Look thumbnails.

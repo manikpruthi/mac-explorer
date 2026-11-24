@@ -80,8 +80,8 @@ final class SidebarView: ThemedView, NSOutlineViewDataSource, NSOutlineViewDeleg
         outline.backgroundColor = .clear
         outline.selectionHighlightStyle = .none
         outline.indentationPerLevel = 14
-        outline.autoresizesOutlineColumn = true
-        outline.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
+        outline.autoresizesOutlineColumn = false
+        outline.columnAutoresizingStyle = .noColumnAutoresizing
         outline.floatsGroupRows = false
         outline.registerForDraggedTypes([FileListView.dragType, .fileURL])
         // Drop feedback is drawn by SidebarCellView so it matches the rest of the app.
@@ -92,12 +92,9 @@ final class SidebarView: ThemedView, NSOutlineViewDataSource, NSOutlineViewDeleg
         outline.onContext = { [weak self] node, event in
             self?.delegate?.sidebarContextMenu(node: node, event: event)
         }
-        if outline.tableColumns.isEmpty {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
-            column.resizingMask = .autoresizingMask
-            outline.addTableColumn(column)
-            outline.outlineTableColumn = column
-        }
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("main"))
+        outline.addTableColumn(column)
+        outline.outlineTableColumn = column
         scroll.documentView = outline
         addSubview(scroll)
     }
@@ -122,6 +119,8 @@ final class SidebarView: ThemedView, NSOutlineViewDataSource, NSOutlineViewDeleg
     override func layout() {
         super.layout()
         scroll.frame = bounds
+        // Fit after sizing the scroll view so AppKit accounts for its current row insets.
+        outline.sizeLastColumnToFit()
     }
 
     override func draw(_ dirtyRect: NSRect) {
