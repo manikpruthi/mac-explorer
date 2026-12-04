@@ -5,6 +5,7 @@ enum PasteboardService {
     private static var internalPaths: [String] = []
     private static var internalCut = false
     private static var ownedChangeCount: Int?
+    private static var cutOperation: UUID?
 
     private static let readingOptions: [NSPasteboard.ReadingOptionKey: Any] = [
         .urlReadingFileURLsOnly: true,
@@ -29,6 +30,7 @@ enum PasteboardService {
         let valid = paths.filter { FileService.exists($0) }
         internalPaths = valid
         internalCut = cut
+        cutOperation = cut && !valid.isEmpty ? UUID() : nil
         if !valid.isEmpty {
             publish(valid)
         }
@@ -53,21 +55,33 @@ enum PasteboardService {
             }
             return ClipboardInfo(paths: systemPaths, cut: false)
         }
+        guard ownedChangeCount == changeCount || ownedChangeCount == nil else {
+            return ClipboardInfo(paths: [], cut: false)
+        }
         return ClipboardInfo(paths: internalPaths, cut: internalCut)
     }
 
     static func pastePlan() -> FileService.PastePlan? {
         let info = current()
         guard !info.paths.isEmpty else { return nil }
-        let internalSource = ownedChangeCount == NSPasteboard.general.changeCount && !internalPaths.isEmpty
-        return FileService.PastePlan(sources: info.paths, cut: info.cut, internalSource: internalSource)
+        return FileService.PastePlan(sources: info.paths, cut: info.cut,
+                                     cutOperation: info.cut ? cutOperation : nil,
+                                     pasteboardGeneration: info.cut ? ownedChangeCount : nil)
     }
 
-    static func finishCut(remaining: [String]) {
-        guard internalCut else { return }
+    static func finishCut(_ plan: FileService.PastePlan, remaining: [String]) {
+        guard let operation = plan.cutOperation, operation == cutOperation else { return }
+        guard plan.pasteboardGeneration == ownedChangeCount else { return }
+        guard plan.pasteboardGeneration == NSPasteboard.general.changeCount else {
+            internalPaths = []
+            internalCut = false
+            cutOperation = nil
+            return
+        }
         internalPaths = remaining
         if remaining.isEmpty {
             internalCut = false
+            cutOperation = nil
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             ownedChangeCount = pasteboard.changeCount
@@ -82,6 +96,7 @@ enum PasteboardService {
         ownedChangeCount = pasteboard.changeCount
         internalPaths = []
         internalCut = false
+        cutOperation = nil
     }
 
     static func hasFiles() -> Bool {

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 enum QuickShareHandoff {
@@ -15,7 +16,17 @@ enum QuickShareHandoff {
         }
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("QuickShare-Handoff", isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true,
+                                   attributes: [.posixPermissions: 0o700])
+            let attributes = try fm.attributesOfItem(atPath: directory.path)
+            guard attributes[.type] as? FileAttributeType == .typeDirectory,
+                  (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid() else { return nil }
+            try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        } catch {
+            return nil
+        }
         removeStaleHandoffs(in: directory)
         let file = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension("json")
         guard (try? data.write(to: file, options: .atomic)) != nil else { return nil }
@@ -36,8 +47,12 @@ enum QuickShareHandoff {
         ) else { return }
         let cutoff = Date().addingTimeInterval(-24 * 60 * 60)
         for file in files where file.pathExtension == "json" {
-            let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
-            if let modified, modified < cutoff { try? fm.removeItem(at: file) }
+            guard UUID(uuidString: file.deletingPathExtension().lastPathComponent) != nil,
+                  let attributes = try? fm.attributesOfItem(atPath: file.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  (attributes[.ownerAccountID] as? NSNumber)?.uint32Value == getuid(),
+                  let modified = attributes[.modificationDate] as? Date, modified < cutoff else { continue }
+            try? fm.removeItem(at: file)
         }
     }
 }
