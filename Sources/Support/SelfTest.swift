@@ -109,7 +109,7 @@ enum SelfTest {
         let movedSource = root.appendingPathComponent("moved.txt")
         try? Data("move".utf8).write(to: movedSource)
         let pasteOutcome = FileService.paste(
-            plan: FileService.PastePlan(sources: [movedSource.path], cut: true, internalSource: true),
+            plan: FileService.PastePlan(sources: [movedSource.path], cut: true, cutOperation: nil, pasteboardGeneration: nil),
             into: alpha.path
         )
         check("cut paste moves", pasteOutcome.result.ok
@@ -127,7 +127,7 @@ enum SelfTest {
         let samePlace = root.appendingPathComponent("stay.txt")
         try? Data("stay".utf8).write(to: samePlace)
         let sameFolderCut = FileService.paste(
-            plan: FileService.PastePlan(sources: [samePlace.path], cut: true, internalSource: true),
+            plan: FileService.PastePlan(sources: [samePlace.path], cut: true, cutOperation: nil, pasteboardGeneration: nil),
             into: root.path
         )
         check("cut paste into same folder is a no-op", sameFolderCut.result.ok

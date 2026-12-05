@@ -182,6 +182,22 @@ await runTest("S02 harness: compress of normal filenames succeeds") {
     try require(result.path.map { FileManager.default.fileExists(atPath: $0) } == true, "archive missing")
 }
 
+await runTest("Compress leaves an existing archive intact when a selected file is missing") {
+    let dir = try makeTempDir("missing-zip-member")
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let present = dir.appendingPathComponent("report[1].txt")
+    let missing = dir.appendingPathComponent("moved.txt")
+    let existing = dir.appendingPathComponent("Archive.zip")
+    try writeText("present", to: present)
+    try writeText("previous archive", to: existing)
+    let result = FileService.compressToArchive([present.path, missing.path])
+    try require(!result.ok, "a partial ZIP was reported as successful")
+    let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+    try require(Set(entries) == ["report[1].txt", "Archive.zip"], "incomplete ZIP or staging directory was left behind")
+    let previous = try String(contentsOf: existing, encoding: .utf8)
+    try require(previous == "previous archive", "the existing archive was replaced")
+}
+
 await runTest("S03 harness: ASCII wildcard search works") {
     let dir = try makeTempDir("s03")
     defer { try? FileManager.default.removeItem(at: dir) }

@@ -305,15 +305,19 @@ enum FileService {
         return result.sorted { $0.0.localizedStandardCompare($1.0) == .orderedAscending }
     }
 
-    static func open(_ path: String, withApplicationAt applicationURL: URL) -> OpResult {
+    static func open(_ path: String, withApplicationAt applicationURL: URL) async -> OpResult {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        NSWorkspace.shared.open(
-            [URL(fileURLWithPath: path)],
-            withApplicationAt: applicationURL,
-            configuration: configuration
-        )
-        return .success(path: path)
+        do {
+            _ = try await NSWorkspace.shared.open(
+                [URL(fileURLWithPath: path)],
+                withApplicationAt: applicationURL,
+                configuration: configuration
+            )
+            return .success(path: path)
+        } catch {
+            return .failure(error.localizedDescription)
+        }
     }
 
     static func reveal(_ path: String) -> OpResult {
@@ -526,7 +530,8 @@ enum FileService {
     struct PastePlan: Sendable {
         var sources: [String]
         var cut: Bool
-        var internalSource: Bool
+        var cutOperation: UUID?
+        var pasteboardGeneration: Int?
     }
 
     static func paste(plan: PastePlan, into dir: String) -> PasteOutcome {
@@ -913,11 +918,28 @@ enum FileService {
         }
         let archivePath = uniqueNewPath(dir: parent, baseName: baseName.isEmpty ? "Archive" : baseName, extension: ".zip")
 
+        let canonicalParent = URL(fileURLWithPath: parent).resolvingSymlinksInPath().path
+        guard !resolvedSources.contains(where: { source in
+            let canonicalSource = URL(fileURLWithPath: source).resolvingSymlinksInPath().path
+            return canonicalSource == "/" || canonicalParent == canonicalSource || canonicalParent.hasPrefix(canonicalSource + "/")
+        }) else {
+            return .failure("Choose a destination outside the items being compressed.")
+        }
+        let stagingDirectory = URL(fileURLWithPath: parent).appendingPathComponent(".MacExplorer-\(UUID().uuidString)")
+        let stagedArchive = stagingDirectory.appendingPathComponent("Archive.zip")
+        do {
+            try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            return .failure(error.localizedDescription)
+        }
+        defer { try? FileManager.default.removeItem(at: stagingDirectory) }
+
         let process = Process()
         if resolvedSources.count == 1 {
             // Same as Finder's Compress: keeps extended attributes and resource forks.
             process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-            process.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", resolvedSources[0], archivePath]
+            process.arguments = ["-c", "-k", "--sequesterRsrc", "--keepParent", resolvedSources[0], stagedArchive.path]
         } else {
             // Store paths relative to the shared ancestor rather than absolute paths,
             // and keep symlinks as links (-y) instead of following them.
@@ -928,7 +950,7 @@ enum FileService {
             }
             process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
             process.currentDirectoryURL = URL(fileURLWithPath: base)
-            process.arguments = ["-r", "-y", "-q", archivePath] + relative
+            process.arguments = ["-r", "-y", "-q", "-MM", "-nw", stagedArchive.path] + relative
         }
 
         let pipe = Pipe()
@@ -944,11 +966,15 @@ enum FileService {
         process.waitUntilExit()
         let output = String(data: data, encoding: .utf8) ?? ""
         if process.terminationStatus != 0 {
-            try? FileManager.default.removeItem(atPath: archivePath)
             let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
             return .failure(trimmed.isEmpty ? "Could not create the archive." : trimmed)
         }
-        return .success(path: archivePath)
+        do {
+            try FileManager.default.moveItem(atPath: stagedArchive.path, toPath: archivePath)
+            return .success(path: archivePath)
+        } catch {
+            return .failure(error.localizedDescription)
+        }
     }
 
 }

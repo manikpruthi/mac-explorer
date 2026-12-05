@@ -1501,9 +1501,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     private func finishPaste(_ outcome: PasteOutcome, plan: FileService.PastePlan, destination: String, origin: OperationOrigin) {
-        if plan.cut && plan.internalSource {
-            PasteboardService.finishCut(remaining: outcome.remainingSources)
-        }
+        PasteboardService.finishCut(plan, remaining: outcome.remainingSources)
         clipboard = PasteboardService.current()
         if let count = outcome.result.count, count > 0 {
             showToast("Pasted \(FormatTools.plural(count, "item"))")
@@ -2844,10 +2842,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     private func open(_ entry: FileEntry, withApplicationAt applicationURL: URL) {
-        AppStore.shared.addRecent(entry)
-        let result = FileService.open(entry.path, withApplicationAt: applicationURL)
-        if !result.ok {
-            showToast(result.error ?? "Could not open “\(entry.name)”.", isError: true)
+        Task {
+            let result = await FileService.open(entry.path, withApplicationAt: applicationURL)
+            if result.ok {
+                AppStore.shared.addRecent(entry)
+            } else {
+                showToast(result.error ?? "Could not open “\(entry.name)”.", isError: true)
+            }
         }
     }
 
