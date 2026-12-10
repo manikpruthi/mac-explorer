@@ -1593,21 +1593,67 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard !paths.isEmpty, !activeTab.location.isArchive else { return }
         let origin = operationOrigin
         Task.detached(priority: .userInitiated) { [weak self] in
-            let receipt = FileService.trashWithReceipt(paths)
-            await self?.finishTrash(receipt, origin: origin)
+            let targets = FileService.partitionDeleteTargets(paths)
+            if targets.permanent.isEmpty {
+                let receipt = FileService.trashWithReceipt(targets.trash)
+                await self?.finishTrash(receipt, origin: origin)
+            } else {
+                await self?.confirmNetworkDelete(targets.permanent, trash: targets.trash, origin: origin)
+            }
         }
     }
 
-    private func finishTrash(_ receipt: FileService.TrashReceipt, origin: OperationOrigin) {
-        let result = receipt.result
-        if !receipt.items.isEmpty {
-            store.lastDeleted = receipt.items
+    private func confirmNetworkDelete(_ paths: [String], trash: [String], origin: OperationOrigin) {
+        // Resolving a network volume can finish after the user has navigated away.
+        guard operationOrigin.tabID == origin.tabID, operationOrigin.location == origin.location,
+              activeTab.selected == Set(paths + trash), overlay == nil else { return }
+        let count = FormatTools.plural(paths.count, "network item")
+        var message = "\(count) will be deleted permanently. This can’t be undone."
+        if !trash.isEmpty {
+            message += " \(FormatTools.plural(trash.count, "local item")) will be moved to Trash."
+        }
+        showConfirm(
+            title: "Delete network items permanently?",
+            message: message,
+            confirmLabel: "Delete permanently",
+            dangerous: true
+        ) { [weak self] in
+            Task.detached(priority: .userInitiated) { [weak self] in
+                let permanent: OpResult
+                if FileService.partitionDeleteTargets(paths).trash.isEmpty {
+                    permanent = FileService.remove(paths)
+                } else {
+                    permanent = .failure("The network location changed. Select the items again and retry.")
+                }
+                let receipt = trash.isEmpty ? nil : FileService.trashWithReceipt(trash)
+                await self?.finishTrash(receipt, permanent: permanent, origin: origin)
+            }
+        }
+    }
+
+    private func finishTrash(
+        _ receipt: FileService.TrashReceipt?,
+        permanent: OpResult? = nil,
+        origin: OperationOrigin
+    ) {
+        let trashed = receipt?.items ?? []
+        let removed = permanent?.count ?? 0
+        if !trashed.isEmpty || removed > 0 {
+            store.lastDeleted = trashed.isEmpty ? nil : trashed
             store.save()
         }
-        if let count = result.count, count > 0 {
-            showToast("Moved \(FormatTools.plural(count, "item")) to Trash")
+        var messages: [String] = []
+        if removed > 0 {
+            messages.append("Deleted \(FormatTools.plural(removed, "item")) permanently")
         }
-        if !result.ok, let error = result.error {
+        if !trashed.isEmpty {
+            messages.append("Moved \(FormatTools.plural(trashed.count, "item")) to Trash")
+        }
+        if let error = permanent?.error {
+            messages.append(error)
+            if let trashError = receipt?.result.error { messages.append(trashError) }
+            showToast(messages.joined(separator: " · "), isError: true)
+        } else if let error = receipt?.result.error {
             let lowered = error.lowercased()
             if lowered.contains("permission") || lowered.contains("operation not permitted") || lowered.contains("denied") {
                 showConfirm(
@@ -1619,8 +1665,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                     self?.openPrivacySettings()
                 }
             } else {
-                showToast(error, isError: true)
+                messages.append(error)
+                showToast(messages.joined(separator: " · "), isError: true)
             }
+        } else if !messages.isEmpty {
+            showToast(messages.joined(separator: " · "))
         }
         refreshOperationOrigin(origin, selection: [])
     }
@@ -3205,6 +3254,39 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         } else {
             report(false, "trash records undo state", "alpha.txt missing")
             report(false, "undo delete restores item", "alpha.txt missing")
+        }
+
+        if let share = ProcessInfo.processInfo.environment["MAC_EXPLORER_SMOKE_NETWORK_SHARE"] {
+            let remote = URL(fileURLWithPath: share).appendingPathComponent("mac-explorer-\(UUID().uuidString).txt")
+            let local = testRoot.appendingPathComponent("alpha.txt")
+            defer { try? fm.removeItem(at: remote) }
+            do {
+                try Data("network delete fixture".utf8).write(to: remote)
+                activeTab.selected = [remote.path]
+                trashSelection()
+                let remoteConfirm = await waitUntil { self.overlay is ConfirmOverlay }
+                report(remoteConfirm && FileService.exists(remote.path), "network delete waits for confirmation")
+                overlay?.onDismiss?()
+                report(FileService.exists(remote.path), "cancel leaves the network file")
+
+                activeTab.selected = [remote.path, local.path]
+                trashSelection()
+                let mixedConfirm = await waitUntil { self.overlay is ConfirmOverlay }
+                report(mixedConfirm && FileService.exists(remote.path) && FileService.exists(local.path),
+                       "mixed delete waits before touching either file")
+                collectClipped("network delete confirmation")
+                (overlay as? ConfirmOverlay)?.triggerConfirm()
+                let removed = await waitUntil {
+                    !FileService.exists(remote.path) && !FileService.exists(local.path) && self.canUndoDelete
+                }
+                report(removed, "mixed delete removes network file and trashes local file")
+                undoDelete()
+                let restored = await waitUntil { FileService.exists(local.path) && !self.canUndoDelete }
+                report(restored && !FileService.exists(remote.path), "undo restores only the local file")
+                _ = await waitUntil { !self.activeTab.loading }
+            } catch {
+                report(false, "create network delete fixture", error.localizedDescription)
+            }
         }
 
         handleSearchChange("smoke")

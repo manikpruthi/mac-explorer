@@ -424,6 +424,26 @@ enum FileService {
 
     // MARK: - Trash / delete
 
+    static func partitionDeleteTargets(_ paths: [String]) -> (trash: [String], permanent: [String]) {
+        var trash: [String] = []
+        var permanent: [String] = []
+        var networkByParent: [URL: Bool] = [:]
+        for path in paths {
+            // The parent determines where the directory entry lives, even for a symlink.
+            let parent = URL(fileURLWithPath: path).deletingLastPathComponent()
+            let isNetwork = networkByParent[parent] ?? (
+                (try? parent.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false
+            )
+            networkByParent[parent] = isNetwork
+            if isNetwork {
+                permanent.append(path)
+            } else {
+                trash.append(path)
+            }
+        }
+        return (trash, permanent)
+    }
+
     struct TrashReceipt: Sendable {
         var result: OpResult
         var items: [DeletedItem]
@@ -480,9 +500,11 @@ enum FileService {
         var count = 0
         var errors: [String] = []
         for target in targets {
-            let resolved = URL(fileURLWithPath: target).standardizedFileURL.path
+            let url = URL(fileURLWithPath: target).standardizedFileURL
+            let resolved = url.path
             let components = resolved.split(separator: "/")
-            if resolved == "/" || resolved == home || components.count < 2 {
+            let isVolume = (try? url.resourceValues(forKeys: [.isVolumeKey]))?.isVolume == true
+            if resolved == "/" || resolved == home || components.count < 2 || isVolume {
                 errors.append("\(PathTools.basename(target)): refusing to permanently delete this location")
                 continue
             }

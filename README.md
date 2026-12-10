@@ -115,9 +115,11 @@ views, Electron/Chromium components, or third-party dependencies.
   items keep symlinks as links and are stored relative to their shared folder), permanent delete
   (confirmed), recursive properties with real size on disk (hard links counted once, “At least…”
   when a very large folder hits the scan limit), Show in Finder,
-  and Open in Terminal. **Undo Delete** restores the last Trash operation (single level) from the
+  and Open in Terminal. On mounted network shares, **Delete** asks for confirmation before
+  permanently deleting the selected items. With a mixed selection, local items go to Trash and
+  remain eligible for **Undo Delete**, which restores the last Trash operation (single level) from the
   command bar, the file context menu, or `⌘Z`; it stays available across launches while the trashed
-  files still exist, and disables after a permanent delete or when the Trash copies are gone. The
+  files still exist, and disables after a permanent-only delete or when the Trash copies are gone. The
   context menu also offers **Open with**, including a compatible-app submenu (the current default
   is checked) and an “Other…” application chooser. Its **Always open .ext files with** submenu
   changes the system-wide default app for that file type, like Finder’s Get Info › Change All,
@@ -159,7 +161,7 @@ views, Electron/Chromium components, or third-party dependencies.
 
 ### Easy mode — use the prebuilt DMG (no Xcode needed)
 
-1. Download **[`release/Mac-Explorer-1.6.1.dmg`](release/Mac-Explorer-1.6.1.dmg)**
+1. Download **[`release/Mac-Explorer-1.9.1.dmg`](release/Mac-Explorer-1.9.1.dmg)**
    (universal: Apple Silicon and Intel).
 2. Double-click the DMG to mount it.
 3. Drag **Mac Explorer.app** onto the **Applications** shortcut in the window.
@@ -183,7 +185,7 @@ open "$HOME/Library/Caches/MacExplorerBuild/Mac Explorer.app"
 
 CLI builds go to `~/Library/Caches/MacExplorerBuild` so Spotlight and the macOS Apps view don't
 list a second copy alongside the installed app. Set `MAC_EXPLORER_BUILD_DIR` to override it.
-`package.sh` writes `release/Mac-Explorer-1.6.1.dmg` and `release/Mac-Explorer-1.6.1.zip`; both
+`package.sh` writes `release/Mac-Explorer-1.9.1.dmg` and `release/Mac-Explorer-1.9.1.zip`; both
 are committed to the repo so the DMG route above works without building anything. The app is
 unsigned. On first launch, right-click **Mac Explorer.app → Open**, or allow it under
 **System Settings → Privacy & Security → Open Anyway**.
