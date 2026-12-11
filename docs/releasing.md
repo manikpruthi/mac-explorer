@@ -6,7 +6,7 @@ Open [Mac Explorer arm64 build](https://github.com/manikpruthi/mac-explorer/acti
 in GitHub Actions, select **Run workflow** on `main`, and open the resulting run. The CLI equivalent
 is `gh workflow run mac-explorer-build.yml --ref main` with repository Actions write access.
 
-On Apple Silicon `macos-15` (with Xcode 16.4), the workflow:
+On Apple Silicon `macos-26` (with Swift 6.2+ for `isolated deinit`), the workflow:
 
 1. Runs `./build.sh test` to compile `MacExplorer` (`arm64` only) and execute `--self-test`
    (77 filesystem, archive, search, duplicate, permissions, metadata, and safety assertions).
