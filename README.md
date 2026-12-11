@@ -151,18 +151,25 @@ views, Electron/Chromium components, or third-party dependencies.
 
 ## Requirements
 
-- macOS 14 or later (Apple Silicon or Intel — the DMG is a universal binary)
-- Nothing else to install if you use the prebuilt DMG
+- Apple Silicon (`arm64`), macOS 14 or later.
+- Nothing else to install if you use the packaged DMG or ZIP.
 - To build from source: Xcode 16+ to open/build the Xcode project, or just the Command Line
   Tools for `build.sh`
 - No third-party dependencies or services
 
 ## Install
 
-### Easy mode — use the prebuilt DMG (no Xcode needed)
+### GitHub Actions build
 
-1. Download **[`release/Mac-Explorer-1.9.1.dmg`](release/Mac-Explorer-1.9.1.dmg)**
-   (universal: Apple Silicon and Intel).
+Open **Actions → Mac Explorer arm64 build → Run workflow** on `main` (manual dispatch only). Open
+the successful run and download `MacExplorer-<version>-macos-arm64` under **Artifacts** within
+seven days. Verify the checksums in `SHA256SUMS.txt`, mount the DMG (or extract the ZIP), drag
+**Mac Explorer.app** into **Applications**, and on first launch right-click **Mac Explorer.app → Open**
+(the app is ad-hoc signed and not notarized). See [docs/releasing.md](docs/releasing.md).
+
+### Prebuilt DMG in repo (legacy universal snapshot)
+
+1. Open `release/Mac-Explorer-1.9.1.dmg` (or build a fresh `arm64` DMG with `./package.sh`).
 2. Double-click the DMG to mount it.
 3. Drag **Mac Explorer.app** onto the **Applications** shortcut in the window.
 4. Open **Applications**, then **right-click Mac Explorer.app → Open** and confirm
@@ -177,21 +184,21 @@ To eject the installer afterward, click the eject icon beside *Mac Explorer* in 
 ### Build from source
 
 ```bash
-./build.sh                  # Debug build -> "$HOME/Library/Caches/MacExplorerBuild/Mac Explorer.app"
-./build.sh release          # Optimized Release build
+./build.sh                  # Debug arm64 build -> "$HOME/Library/Caches/MacExplorerBuild/Mac Explorer.app"
+./build.sh release          # Optimized arm64 Release build
+./build.sh test             # Debug arm64 build + 77 --self-test assertions
 open "$HOME/Library/Caches/MacExplorerBuild/Mac Explorer.app"
-./package.sh                # Release build + DMG and ZIP under release/
+./package.sh                # Release arm64 build + DMG and ZIP under release/
 ```
 
 CLI builds go to `~/Library/Caches/MacExplorerBuild` so Spotlight and the macOS Apps view don't
 list a second copy alongside the installed app. Set `MAC_EXPLORER_BUILD_DIR` to override it.
-`package.sh` writes `release/Mac-Explorer-1.9.1.dmg` and `release/Mac-Explorer-1.9.1.zip`; both
-are committed to the repo so the DMG route above works without building anything. The app is
-unsigned. On first launch, right-click **Mac Explorer.app → Open**, or allow it under
+`package.sh` writes `release/Mac-Explorer-<version>-macos-arm64.dmg` and `.zip`. The app is
+ad-hoc signed. On first launch, right-click **Mac Explorer.app → Open**, or allow it under
 **System Settings → Privacy & Security → Open Anyway**.
 
 The Xcode project is `MacExplorer.xcodeproj` with the shared scheme `MacExplorer`
-(macOS 14 deployment target, bundle id `tools.macexplorer`). `build.sh` is the canonical
+(macOS 14 deployment target, `arm64`, bundle id `tools.macexplorer`). `build.sh` is the canonical
 build for machines with only the Command Line Tools.
 
 ### Full Disk Access
@@ -376,10 +383,12 @@ flags used for documentation include `--location`, `--archive`, `--gallery`, `--
 `--gallery-root`, `--view`, `--theme`, `--details`, `--preview`, `--select-first`, `--search`,
 `--properties`, `--permissions`, `--metadata`, `--clear-metadata`, and `--duplicates`.
 
-Manual end-to-end checks performed: launch to Home, address-bar navigation, breadcrumbs,
-create/rename/copy/cut/paste, Trash and permanent-delete guards, search, tabs and tab close,
-archive browsing and Extract All, Network discovery view, Gallery thumbnails, Properties, About,
-theme switching (light/dark/system), and the full keyboard/menu map.
+Manual end-to-end checks on a physical Mac (not run in GitHub Actions): launch to Home,
+address-bar navigation, breadcrumbs, create/rename/copy/cut/paste, Trash and permanent-delete
+guards, Full Disk Access permissions, SMB Bonjour/Finder mounting, Finder drag/Open With integration,
+search, tabs and tab close, archive browsing and Extract All, Network discovery view, Gallery
+thumbnails, Properties, About, theme switching (light/dark/system), `--ui-test`, and the full
+keyboard/menu map.
 
 ## Known limitations
 

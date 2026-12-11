@@ -1,0 +1,54 @@
+name: Mac Explorer arm64 build
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: Build, self-test and package (macOS arm64)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Verify Apple Silicon runner and toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          swiftc --version
+      - name: Build and run headless self-test
+        env:
+          MAC_EXPLORER_BUILD_DIR: ${{ runner.temp }}/mac-explorer-build
+        run: ./build.sh test
+      - name: Build release app, package DMG/ZIP and verify
+        id: package
+        env:
+          MAC_EXPLORER_BUILD_DIR: ${{ runner.temp }}/mac-explorer-build
+          MAC_EXPLORER_RELEASE_DIR: ${{ runner.temp }}/mac-explorer-release
+        run: |
+          ./package.sh
+          app="$MAC_EXPLORER_BUILD_DIR/Mac Explorer.app"
+          test "$(lipo -archs "$app/Contents/MacOS/MacExplorer")" = arm64
+          codesign --verify --strict "$app"
+          version="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist)"
+          base="Mac-Explorer-$version-macos-arm64"
+          dmg="$MAC_EXPLORER_RELEASE_DIR/$base.dmg"
+          zip="$MAC_EXPLORER_RELEASE_DIR/$base.zip"
+          hdiutil verify "$dmg"
+          unzip -tq "$zip"
+          (cd "$MAC_EXPLORER_RELEASE_DIR" && shasum -a 256 "$base.dmg" "$base.zip" > SHA256SUMS.txt)
+          echo "name=MacExplorer-$version-macos-arm64" >> "$GITHUB_OUTPUT"
+          echo "path=$MAC_EXPLORER_RELEASE_DIR" >> "$GITHUB_OUTPUT"
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: ${{ steps.package.outputs.path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

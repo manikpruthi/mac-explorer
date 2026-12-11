@@ -1,4 +1,6 @@
 #!/bin/bash
+# Builds Apple Silicon (arm64) "Mac Explorer.app" into $HOME/Library/Caches/MacExplorerBuild.
+# Usage: ./build.sh [debug|release|test]
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -10,6 +12,7 @@ MODE="${1:-debug}"
 
 SDK="$(xcrun --show-sdk-path)"
 MIN_MACOS="14.0"
+ARCH="arm64"
 
 if [ "$MODE" = "release" ] || [ "$MODE" = "--release" ]; then
     OPTIMIZATION=(-O -whole-module-optimization)
@@ -23,25 +26,15 @@ while IFS= read -r file; do SOURCES+=("$file"); done < <(find Sources -name '*.s
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-BINARIES=()
-for ARCH in arm64 x86_64; do
-    OUT="$BUILD_DIR/$APP_NAME-$ARCH"
-    echo "Compiling ${#SOURCES[@]} Swift files for $ARCH-apple-macos$MIN_MACOS ($MODE)…"
-    if swiftc -swift-version 6 -sdk "$SDK" -target "$ARCH-apple-macos$MIN_MACOS" "${OPTIMIZATION[@]}" \
-        "${SOURCES[@]}" -o "$OUT"; then
-        BINARIES+=("$OUT")
-    else
-        echo "warning: skipping $ARCH (toolchain cannot target it)" >&2
-    fi
-done
+echo "Compiling ${#SOURCES[@]} Swift files for $ARCH-apple-macos$MIN_MACOS ($MODE)…"
+swiftc -swift-version 6 -sdk "$SDK" -target "$ARCH-apple-macos$MIN_MACOS" "${OPTIMIZATION[@]}" \
+    "${SOURCES[@]}" -o "$APP/Contents/MacOS/$APP_NAME"
 
-if [ "${#BINARIES[@]}" -eq 0 ]; then
-    echo "error: no architectures built" >&2
+architectures="$(lipo -archs "$APP/Contents/MacOS/$APP_NAME")"
+if [ "$architectures" != "$ARCH" ]; then
+    echo "Expected $ARCH for $APP/Contents/MacOS/$APP_NAME, found $architectures" >&2
     exit 1
 fi
-
-lipo -create "${BINARIES[@]}" -output "$APP/Contents/MacOS/$APP_NAME"
-rm -f "${BINARIES[@]}"
 
 find "$APP" -name '*.dSYM' -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
@@ -51,7 +44,8 @@ if [ -f Resources/MacExplorer.icns ]; then
 fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+codesign --force --deep --sign - "$APP" >/dev/null
+codesign --verify --strict "$APP"
 
 touch "$BUILD_DIR/.metadata_never_index"
 echo "Built $APP"
