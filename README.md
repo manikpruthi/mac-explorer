@@ -29,6 +29,11 @@ views, Electron/Chromium components, or third-party dependencies.
   Details, and an overflow menu with pin-to-Quick-access, theme, terminal, and About.
 - **File-aware Cut** from the toolbar, context menu, `⌘X`, and the macOS Edit menu; cut items stay
   dimmed until pasted.
+- **Copy/move progress** — paste and cut-paste open a Windows-style dialog showing the item being
+  copied, percentage, time remaining and items remaining, with a Cancel button (Esc also cancels).
+  Files copy in chunks, so the bar moves smoothly and Cancel stops immediately; cancelling removes
+  the partially copied item and leaves the source untouched. Modes, dates, flags, extended
+  attributes and symlinks are preserved.
 - **Quick access pinning** from any folder’s context menu or the overflow menu. Pins persist and
   expand the navigation pane.
 - **Navigation pane** — Home, Gallery, Network, collapsible Quick access with expandable folder

@@ -227,6 +227,7 @@ enum SelfTest {
         runPermissionTests(root: root)
         runDefaultAppTests(root: root)
         runMetadataTests(root: root)
+        runTransferTests(root: root)
 
         print("")
         print("\(passes) passed, \(failures) failed")
@@ -460,5 +461,93 @@ enum SelfTest {
                   && FileService.defaultAppContentType(forPath: dir.appendingPathComponent("Makefile").path) == nil)
         let unknown = FileService.defaultAppContentType(forPath: dir.appendingPathComponent("custom.mxeunknownext").path)
         check("default app type for unknown extension is dynamic", unknown?.isDynamic == true, unknown?.identifier ?? "nil")
+    }
+
+    private final class ProgressLog: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [TransferProgress] = []
+        func append(_ value: TransferProgress) { lock.withLock { values.append(value) } }
+        var first: TransferProgress? { lock.withLock { values.first } }
+        var last: TransferProgress? { lock.withLock { values.last } }
+    }
+
+    private static func runTransferTests(root: URL) {
+        let fm = FileManager.default
+        let base = root.appendingPathComponent("transfer")
+        let source = base.appendingPathComponent("source")
+        let out = base.appendingPathComponent("out")
+        try? fm.createDirectory(at: source.appendingPathComponent("nested"), withIntermediateDirectories: true)
+        try? fm.createDirectory(at: out, withIntermediateDirectories: true)
+        let payload = Data((0..<200_000).map { UInt8($0 % 251) })
+        let bigFile = source.appendingPathComponent("big.bin")
+        try? payload.write(to: bigFile)
+        try? payload.write(to: source.appendingPathComponent("nested/deep.bin"))
+        let note = source.appendingPathComponent("note.txt")
+        try? Data("note".utf8).write(to: note)
+        try? fm.createSymbolicLink(at: source.appendingPathComponent("link"), withDestinationURL: bigFile)
+        chmod(note.path, 0o640)
+        setxattr(note.path, "com.example.note", "kept", 4, 0, 0)
+
+        let log = ProgressLog()
+        let copied = out.appendingPathComponent("source")
+        let outcome = TransferService.run(sources: [source.path], into: out.path, move: false, progress: { log.append($0) })
+        check("transfer copies a folder tree",
+              outcome.result.ok && fm.fileExists(atPath: copied.appendingPathComponent("nested/deep.bin").path),
+              outcome.result.error ?? "")
+        check("transfer keeps symlinks as links",
+              (try? fm.attributesOfItem(atPath: copied.appendingPathComponent("link").path)[.type] as? FileAttributeType)
+                  == .typeSymbolicLink)
+
+        let copiedNote = copied.appendingPathComponent("note.txt")
+        var noteStat = stat()
+        stat(copiedNote.path, &noteStat)
+        var xattrData = Data(count: 16)
+        let xattrSize = xattrData.withUnsafeMutableBytes {
+            getxattr(copiedNote.path, "com.example.note", $0.baseAddress, 16, 0, 0)
+        }
+        let xattrText = xattrSize > 0 ? String(decoding: xattrData.prefix(xattrSize), as: UTF8.self) : ""
+        check("transfer keeps mode and extended attributes",
+              (noteStat.st_mode & 0o7777) == 0o640 && xattrText == "kept",
+              "mode \(String(noteStat.st_mode & 0o7777, radix: 8)) xattr “\(xattrText)”")
+        check("transfer copies file contents",
+              (try? Data(contentsOf: copied.appendingPathComponent("nested/deep.bin"))) == payload)
+
+        let last = log.last
+        check("transfer starts while preparing", log.first?.isPreparing == true)
+        check("transfer reports totals", last?.itemsTotal == 6 && last?.bytesTotal == 400_004,
+              "items \(last?.itemsTotal ?? -1) bytes \(last?.bytesTotal ?? -1)")
+        check("transfer ends at 100%",
+              last?.itemsDone == last?.itemsTotal && last?.bytesDone == last?.bytesTotal,
+              "items \(last?.itemsDone ?? -1)/\(last?.itemsTotal ?? -1) bytes \(last?.bytesDone ?? -1)/\(last?.bytesTotal ?? -1)")
+
+        let partial = out.appendingPathComponent("source - Copy").path
+        let cancelled = TransferService.run(
+            sources: [source.path],
+            into: out.path,
+            move: false,
+            isCancelled: { FileManager.default.fileExists(atPath: partial) }
+        )
+        let leftovers = (try? fm.contentsOfDirectory(atPath: out.path)) ?? []
+        check("cancelling mid-copy removes the partial copy and keeps the source",
+              cancelled.cancelled && cancelled.remainingSources == [source.path]
+                  && leftovers == ["source"] && fm.fileExists(atPath: source.path),
+              "cancelled=\(cancelled.cancelled) leftovers=\(leftovers)")
+
+        let movable = base.appendingPathComponent("movable")
+        try? fm.createDirectory(at: movable, withIntermediateDirectories: true)
+        try? payload.write(to: movable.appendingPathComponent("file.bin"))
+        let moved = TransferService.run(sources: [movable.path], into: out.path, move: true)
+        check("transfer moves a folder",
+              moved.result.ok && !fm.fileExists(atPath: movable.path)
+                  && fm.fileExists(atPath: out.appendingPathComponent("movable/file.bin").path),
+              moved.result.error ?? "")
+
+        let keep = base.appendingPathComponent("keep")
+        try? fm.createDirectory(at: keep, withIntermediateDirectories: true)
+        try? payload.write(to: keep.appendingPathComponent("file.bin"))
+        let cancelledMove = TransferService.run(sources: [keep.path], into: out.path, move: true, isCancelled: { true })
+        check("cancelled move keeps the source",
+              cancelledMove.cancelled && cancelledMove.remainingSources == [keep.path]
+                  && fm.fileExists(atPath: keep.appendingPathComponent("file.bin").path))
     }
 }

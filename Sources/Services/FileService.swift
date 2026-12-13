@@ -557,90 +557,12 @@ enum FileService {
     }
 
     static func paste(plan: PastePlan, into dir: String) -> PasteOutcome {
-        let targetRoot = URL(fileURLWithPath: dir).standardizedFileURL.path
-        var created: [String] = []
-        var errors: [String] = []
-        var remaining: [String] = []
-
-        for source in plan.sources {
-            let resolved = URL(fileURLWithPath: source).standardizedFileURL.path
-            guard exists(resolved) else {
-                errors.append("\(PathTools.basename(source)): no longer exists")
-                continue
-            }
-            let isDirectory = statInfo(resolved)?.isDirectory ?? false
-            if plan.cut && (resolved == targetRoot || PathTools.dirname(resolved) == targetRoot) {
-                continue
-            }
-            if isDirectory && targetRoot.hasPrefix(resolved + "/") {
-                errors.append("\(PathTools.basename(source)): can’t paste a folder into itself")
-                remaining.append(source)
-                continue
-            }
-            let destination = uniquePastePath(dir: targetRoot, sourceName: PathTools.basename(resolved), sourceIsDirectory: isDirectory)
-            do {
-                if plan.cut {
-                    try moveItem(from: source, to: destination)
-                } else {
-                    try copyItem(from: source, to: destination)
-                }
-                created.append(destination)
-            } catch {
-                errors.append("\(PathTools.basename(source)): \(error.localizedDescription)")
-                remaining.append(source)
-            }
-        }
-
-        let result = OpResult(
-            ok: errors.isEmpty,
-            error: errors.isEmpty ? nil : errors.joined(separator: " · "),
-            path: nil,
-            paths: created,
-            count: created.count
-        )
-        return PasteOutcome(result: result, remainingSources: remaining)
+        let outcome = TransferService.run(mode: .paste, sources: plan.sources, into: dir, move: plan.cut)
+        return PasteOutcome(result: outcome.result, remainingSources: outcome.remainingSources)
     }
 
     static func transfer(_ sources: [String], to destination: String, copy: Bool) -> OpResult {
-        let destinationRoot = URL(fileURLWithPath: destination).standardizedFileURL.path
-        guard let destinationInfo = statInfo(destinationRoot), destinationInfo.isDirectory else {
-            return .failure("The destination folder no longer exists.")
-        }
-
-        var created: [String] = []
-        var errors: [String] = []
-
-        for source in sources {
-            let resolved = URL(fileURLWithPath: source).standardizedFileURL.path
-            if resolved == destinationRoot { continue }
-            if !copy && PathTools.dirname(resolved) == destinationRoot { continue }
-            guard let info = statInfo(resolved) else {
-                errors.append("\(PathTools.basename(source)): no longer exists")
-                continue
-            }
-            if info.isDirectory && destinationRoot.hasPrefix(resolved + "/") {
-                errors.append("\(PathTools.basename(source)): can’t move a folder into itself")
-                continue
-            }
-            let target = uniquePastePath(
-                dir: destinationRoot,
-                sourceName: PathTools.basename(resolved),
-                sourceIsDirectory: info.isDirectory
-            )
-            do {
-                if copy {
-                    try copyItem(from: resolved, to: target)
-                } else {
-                    try moveItem(from: resolved, to: target)
-                }
-                created.append(target)
-            } catch {
-                errors.append("\(PathTools.basename(source)): \(error.localizedDescription)")
-            }
-        }
-
-        return OpResult(ok: errors.isEmpty, error: errors.isEmpty ? nil : errors.joined(separator: " · "),
-                        path: nil, paths: created, count: created.count)
+        TransferService.run(mode: .drop, sources: sources, into: destination, move: !copy).result
     }
 
     // MARK: - Properties

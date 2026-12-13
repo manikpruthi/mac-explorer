@@ -19,6 +19,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private var toastWork: DispatchWorkItem?
     private var searchWork: DispatchWorkItem?
     private var searchTask: Task<Void, Never>?
+    private var transferTask: Task<Void, Never>?
+    private var transferStopFlag: TransferStopFlag?
     /// Set when the watched folder changed while search results were showing; the listing
     /// is reloaded once search is cleared instead of restarting the search on every event.
     private var listingStaleWhileSearching = false
@@ -1489,21 +1491,46 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     private func paste(into destination: String) {
+        guard transferTask == nil else { return }
         guard let plan = PasteboardService.pastePlan() else {
             showToast("The clipboard is empty.", isError: true)
             return
         }
         let origin = operationOrigin
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let outcome = FileService.paste(plan: plan, into: destination)
-            await self?.finishPaste(outcome, plan: plan, destination: destination, origin: origin)
+        let stopFlag = TransferStopFlag()
+        let overlay = TransferOverlay(move: plan.cut, sources: plan.sources, destination: destination)
+        overlay.onCancel = { stopFlag.stop() }
+        transferStopFlag = stopFlag
+        presentOverlay(overlay)
+        transferTask = Task.detached(priority: .userInitiated) { [weak self, overlay] in
+            let outcome = TransferService.run(
+                sources: plan.sources,
+                into: destination,
+                move: plan.cut,
+                isCancelled: { stopFlag.isStopped },
+                progress: { progress in
+                    Task { @MainActor [weak overlay] in overlay?.update(progress) }
+                }
+            )
+            await self?.finishPaste(outcome, plan: plan, destination: destination, origin: origin, overlay: overlay)
         }
     }
 
-    private func finishPaste(_ outcome: PasteOutcome, plan: FileService.PastePlan, destination: String, origin: OperationOrigin) {
+    private func finishPaste(
+        _ outcome: TransferOutcome,
+        plan: FileService.PastePlan,
+        destination: String,
+        origin: OperationOrigin,
+        overlay: TransferOverlay
+    ) {
+        transferTask = nil
+        transferStopFlag = nil
+        if self.overlay === overlay { dismissOverlay() }
         PasteboardService.finishCut(plan, remaining: outcome.remainingSources)
         clipboard = PasteboardService.current()
-        if let count = outcome.result.count, count > 0 {
+        if outcome.cancelled {
+            showToast(plan.cut ? "Move cancelled" : "Copy cancelled")
+        } else if let count = outcome.result.count, count > 0 {
             showToast("Pasted \(FormatTools.plural(count, "item"))")
         }
         if !outcome.result.ok, let error = outcome.result.error, error != "The clipboard is empty." {
@@ -2069,6 +2096,10 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
         if let overlay {
+            if let transfer = overlay as? TransferOverlay {
+                if event.keyCode == 53 { transfer.requestCancel() }
+                return true
+            }
             if event.keyCode == 53 {
                 dismissOverlay()
                 return true
@@ -2352,6 +2383,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     func windowWillClose(_ notification: Notification) {
         cancelSearchWork()
+        transferStopFlag?.stop()
         networkToken = UUID()
         networkTask?.cancel()
         networkTask = nil
@@ -3678,6 +3710,14 @@ final class BrowserWindow: NSWindow {
         }
         super.sendEvent(event)
     }
+}
+
+/// Shared between the main thread and the transfer worker; checked once per file and per chunk.
+private final class TransferStopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    var isStopped: Bool { lock.withLock { stopped } }
+    func stop() { lock.withLock { stopped = true } }
 }
 
 final class ProgressLineView: NSView {
