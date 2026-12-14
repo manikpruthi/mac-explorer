@@ -71,6 +71,11 @@ enum FileKinds {
         return "\(ext.uppercased()) file"
     }
 
+    /// Kinds Quick Look can poster-frame, the way Finder thumbnails them in icon view.
+    static func supportsThumbnail(_ kind: FileKind) -> Bool {
+        kind == .image || kind == .video || kind == .pdf
+    }
+
     static func isBrowsableArchive(_ name: String) -> Bool {
         _ = registered
         return browsableArchives.contains(extensionOf(name))

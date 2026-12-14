@@ -19,14 +19,20 @@ final class QuickLookPreview: NSObject, @preconcurrency QLPreviewPanelDataSource
 
     func show(paths: [String], current: Int) {
         guard !paths.isEmpty, let panel = QLPreviewPanel.shared() else { return }
-        self.paths = paths
-        items = paths.map { URL(fileURLWithPath: $0) as NSURL }
         isOpen = true
         panel.dataSource = self
         panel.delegate = self
-        panel.reloadData()
-        panel.currentPreviewItemIndex = min(max(0, current), items.count - 1)
-        shownPath = self.paths[min(max(0, current), items.count - 1)]
+        let clamped = min(max(0, current), paths.count - 1)
+        if self.paths != paths {
+            self.paths = paths
+            items = paths.map { URL(fileURLWithPath: $0) as NSURL }
+            panel.reloadData()
+        }
+        // If the panel merely has to come back in front of a new file, re-pointing the
+        // index keeps the already-loaded preview controller; a full reload would
+        // discard it and pay the generator spin-up again.
+        panel.currentPreviewItemIndex = clamped
+        shownPath = paths[clamped]
         panel.updateController()
         panel.makeKeyAndOrderFront(nil)
     }
@@ -48,7 +54,16 @@ final class QuickLookPreview: NSObject, @preconcurrency QLPreviewPanelDataSource
     func sync(paths: [String]) {
         guard isOpen, let panel = QLPreviewPanel.shared() else { return }
         guard paths != self.paths else { return }
-        let shown = currentPreviewPath()
+        let shown = shownPath ?? currentPreviewPath()
+        if let shown, paths.contains(shown), Set(paths) == Set(self.paths) {
+            // Same files, new order (sort/filter churn): just move the index and keep
+            // the loaded preview controller instead of reloading the data source.
+            self.paths = paths
+            items = paths.map { URL(fileURLWithPath: $0) as NSURL }
+            panel.currentPreviewItemIndex = paths.firstIndex(of: shown) ?? 0
+            shownPath = paths[panel.currentPreviewItemIndex]
+            return
+        }
         self.paths = paths
         items = paths.map { URL(fileURLWithPath: $0) as NSURL }
         panel.reloadData()

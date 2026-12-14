@@ -411,9 +411,17 @@ final class BreadcrumbButton: HoverButton {
     var onDrop: (([String], String, Bool) -> Void)?
 
     private func acceptable(_ info: NSDraggingInfo) -> Bool {
-        guard dropPath != nil else { return false }
+        guard let dropPath else { return false }
         let types = info.draggingPasteboard.types ?? []
-        return types.contains(FileListView.dragType) || types.contains(.fileURL)
+        guard types.contains(FileListView.dragType) || types.contains(.fileURL) else { return false }
+        // Same no-op rule as the other targets: a move onto the items' own folder
+        // must not highlight, or the drop appears to work and then does nothing.
+        if types.contains(FileListView.dragType), !NSEvent.modifierFlags.contains(.option) {
+            let dragged = FileListView.draggedPaths(info)
+            if !dragged.isEmpty, dragged.contains(dropPath) { return false }
+            if !dragged.isEmpty, dragged.allSatisfy({ PathTools.dirname($0) == dropPath }) { return false }
+        }
+        return true
     }
 
     private func dragOperation(for info: NSDraggingInfo) -> NSDragOperation {

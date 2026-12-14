@@ -37,6 +37,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
     private let stateContainer = FlippedView()
 
     private var entries: [FileEntry] = []
+    /// Folder being listed, when known. A move back onto it must be refused at
+    /// validate time; the controller also toasts it if a drop still lands there.
+    var currentFolderPath: String?
     private var mode: ViewMode = .details
     private var selected: Set<String> = []
     private var focusedPath: String?
@@ -1109,8 +1112,16 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         guard acceptsDrag(info) else { return [] }
         if row >= 0 && row < entries.count, entries[row].isDirectory,
            !Self.draggedPaths(info).contains(entries[row].path) {
+            guard !isNoOpMove(info, destination: entries[row].path) else {
+                tableView.setDropRow(-1, dropOperation: .above)
+                return []
+            }
             tableView.setDropRow(row, dropOperation: .on)
         } else {
+            if let current = currentFolderPath, isNoOpMove(info, destination: current) {
+                tableView.setDropRow(-1, dropOperation: .above)
+                return []
+            }
             tableView.setDropRow(-1, dropOperation: .on)
         }
         return dragOperation(info)
@@ -1149,8 +1160,10 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         let item = proposedDropIndexPath.pointee.item
         if item >= 0 && item < entries.count && entries[item].isDirectory
             && !Self.draggedPaths(draggingInfo).contains(entries[item].path) {
+            if isNoOpMove(draggingInfo, destination: entries[item].path) { return [] }
             proposedDropOperation.pointee = .on
         } else {
+            if let current = currentFolderPath, isNoOpMove(draggingInfo, destination: current) { return [] }
             proposedDropOperation.pointee = .before
             proposedDropIndexPath.pointee = NSIndexPath(forItem: -1, inSection: 0)
         }
@@ -1225,6 +1238,16 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
               let data = json.data(using: .utf8),
               let paths = try? JSONDecoder().decode([String].self, from: data) else { return [] }
         return Set(paths)
+    }
+
+    /// True only for a move (internal drag, no Option) whose every item already
+    /// lives in `destination` — the exact drop TransferService would silently skip.
+    private func isNoOpMove(_ info: NSDraggingInfo, destination: String) -> Bool {
+        let types = info.draggingPasteboard.types ?? []
+        guard types.contains(Self.dragType), !NSEvent.modifierFlags.contains(.option) else { return false }
+        let paths = Self.draggedPaths(info)
+        guard !paths.isEmpty else { return false }
+        return paths.allSatisfy { PathTools.dirname($0) == destination }
     }
 
     private func acceptsDrag(_ info: NSDraggingInfo) -> Bool {
@@ -1824,6 +1847,7 @@ final class IconTileView: NSView {
     }
 
     func configure(entry: FileEntry, iconSize: CGFloat, selected: Bool, focused: Bool, cut: Bool, showExtensions: Bool) {
+        let sameFile = self.entry?.path == entry.path
         self.entry = entry
         self.iconSize = iconSize
         self.focused = focused
@@ -1834,8 +1858,12 @@ final class IconTileView: NSView {
         iconView.alphaValue = cut ? 0.45 : 1
         checkbox.state = selected ? .on : .off
         let placeholder = IconService.shared.fileIcon(for: entry, size: iconSize)
-        iconView.image = placeholder
-        if entry.kind == .image {
+        // A selection-only reload reuses cells; don't flash the generic icon over a
+        // thumbnail this cell already shows for the same file.
+        if iconView.image == nil || !sameFile {
+            iconView.image = placeholder
+        }
+        if FileKinds.supportsThumbnail(entry.kind) {
             let path = entry.path
             IconService.shared.thumbnail(for: entry, size: iconSize * 2) { [weak self] image in
                 guard let self, let image, self.entry?.path == path else { return }

@@ -499,11 +499,18 @@ final class SidebarView: ThemedView, NSOutlineViewDataSource, NSOutlineViewDeleg
             setDropTarget(nil)
             return []
         }
+        // A move onto the items' own folder is a no-op; refuse it at highlight time
+        // rather than accepting the drop and silently doing nothing.
+        let dragged = FileListView.draggedPaths(info)
+        let types = info.draggingPasteboard.types ?? []
+        if types.contains(FileListView.dragType), !NSEvent.modifierFlags.contains(.option),
+           !dragged.isEmpty, dragged.allSatisfy({ PathTools.dirname($0) == path }) {
+            setDropTarget(nil)
+            return []
+        }
         outlineView.setDropItem(node, dropChildIndex: NSOutlineViewDropOnItemIndex)
         setDropTarget(node)
-        let types = info.draggingPasteboard.types ?? []
         let internalDrag = types.contains(FileListView.dragType)
-        _ = path
         if internalDrag && !NSEvent.modifierFlags.contains(.option) {
             return .move
         }

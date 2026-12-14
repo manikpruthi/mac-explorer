@@ -82,7 +82,7 @@ final class DetailsPaneView: ThemedView {
             nameLabel.stringValue = single.name
             subLabel.stringValue = FileKinds.typeLabel(single.name, single.isDirectory)
             previewImage.image = IconService.shared.fileIcon(for: single, size: 72)
-            if single.kind == .image {
+            if FileKinds.supportsThumbnail(single.kind) {
                 IconService.shared.thumbnail(for: single, size: 300) { [weak self] image in
                     guard let self, let image, self.entries.first?.path == single.path else { return }
                     self.previewImage.image = image

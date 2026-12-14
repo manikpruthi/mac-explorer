@@ -3,6 +3,8 @@ import QuickLookUI
 
 /// Windows-style preview pane. The Quick Look view is only created while the pane is open and is
 /// closed (releasing its renderer) when the pane goes away or the selection can't be previewed.
+/// While Quick Look generates the real preview, the cached poster thumbnail is shown so the
+/// pane paints instantly, the way Finder's preview does.
 @MainActor
 final class PreviewPaneView: ThemedView {
     var onClose: (() -> Void)?
@@ -13,7 +15,9 @@ final class PreviewPaneView: ThemedView {
     private let placeholderLabel = makeLabel("", size: 12.5, color: Theme.textSecondary, lines: 4)
     private var quickLookView: QLPreviewView?
     private var shownPath: String?
-    private var pendingWork: DispatchWorkItem?
+    /// Poster shown under the Quick Look view while it spins up. Stays until the real
+    /// preview arrives, so fast arrowing never flashes a blank pane.
+    private let posterView = NSImageView()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -25,7 +29,9 @@ final class PreviewPaneView: ThemedView {
         closeButton.toolTip = "Close preview pane"
         placeholderIcon.imageScaling = .scaleProportionallyUpOrDown
         placeholderLabel.alignment = .center
-        [headLabel, closeButton, placeholderIcon, placeholderLabel].forEach { addSubview($0) }
+        posterView.imageScaling = .scaleProportionallyUpOrDown
+        posterView.isHidden = true
+        [headLabel, closeButton, placeholderIcon, placeholderLabel, posterView].forEach { addSubview($0) }
         showPlaceholder("Select a file to preview its contents.", icon: nil)
     }
 
@@ -35,13 +41,10 @@ final class PreviewPaneView: ThemedView {
 
     /// Releases the Quick Look renderer. Call before removing the pane.
     func tearDown() {
-        pendingWork?.cancel()
-        pendingWork = nil
         releaseQuickLook()
     }
 
     func update(entries: [FileEntry]) {
-        pendingWork?.cancel()
         guard entries.count == 1, let entry = entries.first else {
             shownPath = nil
             releaseQuickLook()
@@ -58,13 +61,27 @@ final class PreviewPaneView: ThemedView {
             showPlaceholder(entry.name, icon: IconService.shared.fileIcon(for: entry, size: 96))
             return
         }
-        // Debounce so arrowing through a folder doesn't spin up a renderer for every row.
-        let work = DispatchWorkItem { [weak self] in
-            guard let self, self.shownPath == entry.path else { return }
-            self.showQuickLook(entry)
+        // No debounce: show the poster right away and point the reused Quick Look view
+        // at the file in the same beat. Arrow keys would otherwise each restart a timer
+        // and the pane would only ever trail the selection.
+        showPoster(entry)
+        showQuickLook(entry)
+    }
+
+    private func showPoster(_ entry: FileEntry) {
+        guard FileKinds.supportsThumbnail(entry.kind) else {
+            posterView.isHidden = true
+            return
         }
-        pendingWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+        let known = IconService.shared.cachedThumbnail(for: entry, size: 480)
+        posterView.image = known ?? IconService.shared.fileIcon(for: entry, size: 96)
+        posterView.isHidden = false
+        guard known == nil else { return }
+        let path = entry.path
+        IconService.shared.thumbnail(for: entry, size: 480) { [weak self] image in
+            guard let self, let image, self.shownPath == path else { return }
+            self.posterView.image = image
+        }
     }
 
     private func showQuickLook(_ entry: FileEntry) {
@@ -78,17 +95,51 @@ final class PreviewPaneView: ThemedView {
             }
             created.autostarts = true
             created.shouldCloseWithWindow = true
+            // The poster stays visible above the view until Quick Look first paints,
+            // so the video plugin's seek-and-decode never shows as a blank pane.
+            created.alphaValue = 0
             addSubview(created)
             quickLookView = created
             view = created
         }
         placeholderIcon.isHidden = true
         placeholderLabel.isHidden = true
+        if posterView.isHidden {
+            view.alphaValue = 1
+        }
         view.isHidden = false
         view.previewItem = URL(fileURLWithPath: entry.path) as NSURL
+        revealWhenReady(view)
+    }
+
+    /// Quick Look paints asynchronously and exposes no "ready" signal; its preview
+    /// content arrives as subviews. Fade the view in once it has some so the poster
+    /// hands off without a blank flash. A bounded wait keeps files Quick Look cannot
+    /// preview from staying hidden behind the poster forever.
+    private func revealWhenReady(_ view: QLPreviewView) {
+        let path = shownPath
+        var attempts = 0
+        func poll() {
+            guard self.quickLookView === view, self.shownPath == path else { return }
+            attempts += 1
+            if !view.subviews.isEmpty {
+                view.alphaValue = 1
+                posterView.isHidden = true
+                return
+            }
+            if attempts >= 20 {
+                // Still nothing after a second: show whatever Quick Look has.
+                view.alphaValue = 1
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { poll() }
     }
 
     private func releaseQuickLook() {
+        posterView.isHidden = true
+        posterView.image = nil
         guard let quickLookView else { return }
         quickLookView.previewItem = nil
         quickLookView.close()
@@ -98,6 +149,7 @@ final class PreviewPaneView: ThemedView {
 
     private func showPlaceholder(_ text: String, icon: NSImage?) {
         quickLookView?.isHidden = true
+        posterView.isHidden = true
         placeholderIcon.image = icon
         placeholderIcon.isHidden = icon == nil
         placeholderLabel.stringValue = text
@@ -115,6 +167,7 @@ final class PreviewPaneView: ThemedView {
         headLabel.frame = NSRect(x: padding, y: 14, width: bounds.width - 70, height: 16)
         closeButton.frame = NSRect(x: bounds.width - padding - 24, y: 8, width: 24, height: 24)
         quickLookView?.frame = previewFrame()
+        posterView.frame = previewFrame()
         let hasIcon = !placeholderIcon.isHidden
         let centerY = 40 + (bounds.height - 40) / 2
         placeholderIcon.frame = NSRect(x: (bounds.width - 96) / 2, y: centerY - 70, width: 96, height: 96)

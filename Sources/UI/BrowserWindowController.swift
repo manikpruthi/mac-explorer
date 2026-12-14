@@ -698,6 +698,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard let list = explicitList ?? fileListView else { return }
         let tab = activeTab
         let visible = visibleEntries()
+        list.currentFolderPath = tab.location.readPath
         // While a reload is in flight (e.g. right after "New folder"), the new item
         // isn't listed yet; keep the pending rename instead of dropping it.
         if let renamingPath, !tab.loading, !visible.contains(where: { $0.path == renamingPath }) {
@@ -827,6 +828,13 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         if quickLook.isOpen {
             quickLook.sync(paths: previewablePaths())
+        }
+        // Warm the focused file's poster while it sits selected, so hitting Space
+        // later paints from the Quick Look daemon cache instead of generating cold.
+        if let focused = activeTab.focusedPath,
+           let entry = selection.first(where: { $0.path == focused }),
+           FileKinds.supportsThumbnail(entry.kind) {
+            IconService.shared.prefetchThumbnail(for: entry)
         }
     }
 
@@ -1541,18 +1549,54 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     private func transfer(paths: [String], destination: String, copy: Bool) {
         guard !paths.isEmpty else { return }
+        // Serialize with paste: two drops running at once could race the exclusive-name
+        // allocation that keeps a destination from ever being overwritten.
+        guard transferTask == nil else { return }
         if case .archive(_, let root, _) = activeTab.location,
-           paths.contains(where: { $0 == root || $0.hasPrefix(root + "/") })
-                || destination == root || destination.hasPrefix(root + "/") { return }
+           destination == root || destination.hasPrefix(root + "/") { return }
+        // Dropping items back onto their own folder is a no-op in Finder; say so
+        // once per drop instead of silently swallowing it. Copies still count,
+        // since they legitimately create "- Copy" suffixed duplicates.
+        if !copy {
+            let overlaps = paths.filter { FileService.exists($0) && PathTools.dirname($0) == destination }
+            if overlaps.count == paths.count {
+                showToast("Already in “\(PathTools.basename(destination))”")
+                return
+            }
+        }
+        let move = !copy
         let origin = operationOrigin
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let result = FileService.transfer(paths, to: destination, copy: copy)
-            await self?.finishTransfer(result, destination: destination, copy: copy, origin: origin)
+        let stopFlag = TransferStopFlag()
+        let overlay = TransferOverlay(move: move, sources: paths, destination: destination)
+        overlay.onCancel = { stopFlag.stop() }
+        transferStopFlag = stopFlag
+        presentOverlay(overlay)
+        transferTask = Task.detached(priority: .userInitiated) { [weak self, overlay] in
+            let outcome = TransferService.run(
+                mode: .drop,
+                sources: paths,
+                into: destination,
+                move: move,
+                isCancelled: { stopFlag.isStopped },
+                progress: { progress in
+                    Task { @MainActor [weak overlay] in overlay?.update(progress) }
+                }
+            )
+            await self?.finishTransfer(
+                outcome, destination: destination, copy: copy, origin: origin, overlay: overlay)
         }
     }
 
-    private func finishTransfer(_ result: OpResult, destination: String, copy: Bool, origin: OperationOrigin) {
-        if let count = result.count, count > 0 {
+    private func finishTransfer(
+        _ outcome: TransferOutcome, destination: String, copy: Bool, origin: OperationOrigin, overlay: TransferOverlay
+    ) {
+        transferTask = nil
+        transferStopFlag = nil
+        if self.overlay === overlay { dismissOverlay() }
+        let result = outcome.result
+        if outcome.cancelled {
+            showToast(copy ? "Copy cancelled" : "Move cancelled")
+        } else if let count = result.count, count > 0 {
             showToast("\(copy ? "Copied" : "Moved") \(FormatTools.plural(count, "item"))")
         }
         if !result.ok, let error = result.error {
@@ -2306,6 +2350,15 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         guard contentHost === fileListView, let entry = previewEntry() else { return }
         let paths = previewablePaths()
         guard let current = paths.firstIndex(of: entry.path) else { return }
+        // Warm the poster cache for the file and its neighbours so Quick Look paints
+        // its first frame from cache instead of asking the daemon to generate one.
+        let visible = visibleEntries()
+        let byPath = Dictionary(visible.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+        for index in max(0, current - 1)...min(paths.count - 1, current + 1) {
+            if let neighbour = byPath[paths[index]] {
+                IconService.shared.prefetchThumbnail(for: neighbour)
+            }
+        }
         quickLook.show(paths: paths, current: current)
     }
 

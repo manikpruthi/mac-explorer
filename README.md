@@ -45,10 +45,14 @@ views, Electron/Chromium components, or third-party dependencies.
 - **Archive browsing** — ZIP/TAR/GZ/BZ2/XZ and other `bsdtar` formats open in a read-only extracted
   view with breadcrumbs, Up/Back, copy-out, file opening, and Extract All.
 - **Drag and drop** — internal drops move onto folders, breadcrumb folders in the address bar, or the
-  navigation pane (Option copies); Finder drops copy in. While dragging, the selection shrinks to a
+  navigation pane (Option copies); Finder drops copy in. Drops run through the same progress dialog
+  as cut/paste (cancellable), and a move within one volume is an instant rename rather than a
+  copy. While dragging, the selection shrinks to a
   small icon pile with an item-count badge under the pointer, so the list stays visible, and the
   folder, sidebar entry or breadcrumb under the pointer gets an accent highlight. A folder that is
-  part of the drag is never offered as its own target. Dragging any number of selected items
+  part of the drag is never offered as its own target, and neither is the folder the dragged items
+  already live in — dropping a move back onto its own folder highlights nothing instead of silently
+  doing nothing. Dragging any number of selected items
   (including a `⌘A` selection with some items ⌘-clicked off) is safe, and a drag that ends or is
   cancelled over the navigation pane (including one abandoned by another app) no longer crashes.
 - **Five views** — Details, Large icons, Medium icons, List, and Tiles. Details has sortable,
@@ -70,7 +74,10 @@ views, Electron/Chromium components, or third-party dependencies.
 - **Preview pane** (`⌥⌘P`, View menu, or the command bar’s View ▾ / ⋯ menus) — a Windows-style
   live preview of the selected file (documents, PDFs, images, video, source code, and anything else
   Quick Look renders). It shares the right-hand slot with the Details pane (opening one closes the
-  other), waits ~120 ms while you arrow through files, and releases its renderer when closed.
+  other), paints the cached poster thumbnail instantly while Quick Look loads the real preview
+  (no debounce while arrowing), and releases its renderer when closed. Large/medium icon views
+  likewise show Quick Look poster frames for videos and PDFs in the tile, Finder-style, while
+  `Space` Quick Look prefetches the focused file’s poster so the panel opens warm.
 - **Permissions editor** — **Permissions…** from the file context menu, the File menu, or the
   Properties dialog. Owner/Group/Everyone read-write-execute checkboxes kept in sync with a numeric
   (octal) field and `rwxr-xr-x` display, plus the Finder **Locked** flag. For folders, **Apply to
@@ -320,6 +327,8 @@ memory column; `ps` RSS is higher only because it counts shared framework pages)
 ```bash
 footprint "$(pgrep -x MacExplorer | head -1)" | grep phys_footprint
 # 36 MB idle Home · 41 MB details view · 48 MB with the details pane (1.4.0, release build)
+# 51 MB idle Home (phys, peak 52 MB) · 37 MB Large icons with video posters · 0.66 s self-test
+# (14 Dec 2026, debug build, HEAD 91300f3 + drag/thumbnail/preview fixes; full sheet in ~/Documents)
 ```
 
 The real memory cost stays low even with 16 MB of thumbnails cached. (`ps` RSS reports

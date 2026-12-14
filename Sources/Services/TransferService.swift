@@ -76,8 +76,22 @@ enum TransferService {
 
         let tracker = Tracker(isCancelled: isCancelled, emit: progress)
         tracker.emitPreparing()
-        let totals = jobs.map { scan($0.resolved, tracker: tracker) }
-        tracker.setTotals(items: totals.reduce(0) { $0 + $1.items }, bytes: totals.reduce(0) { $0 + $1.bytes })
+        // A move within one volume is a rename: instant at any tree size, so don't
+        // walk the whole tree first just to size a progress bar nobody needs.
+        // Cross-volume moves and copies still scan, for honest remaining counts.
+        let destDevice = FileService.statInfo(targetRoot)?.device
+        let needsScan = !move || jobs.contains { job in
+            guard let device = FileService.statInfo(job.resolved)?.device, let destDevice else { return true }
+            return device != destDevice
+        }
+        let totals: [RootTotals]
+        if needsScan {
+            totals = jobs.map { scan($0.resolved, tracker: tracker) }
+            tracker.setTotals(items: totals.reduce(0) { $0 + $1.items }, bytes: totals.reduce(0) { $0 + $1.bytes })
+        } else {
+            totals = jobs.map { _ in RootTotals() }
+            tracker.setTotals(items: jobs.count, bytes: 0)
+        }
 
         for (index, job) in jobs.enumerated() {
             if tracker.isCancelled {
