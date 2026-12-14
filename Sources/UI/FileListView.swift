@@ -147,6 +147,8 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         layout.minimumLineSpacing = 2
         layout.sectionInset = NSEdgeInsets(top: 12, left: 14, bottom: 24, right: 14)
         collectionView.collectionViewLayout = layout
+        collectionView.register(FileIconItemView.self, forItemWithIdentifier: FileIconItemView.identifier)
+        collectionView.register(FileTileItemView.self, forItemWithIdentifier: FileTileItemView.identifier)
         collectionView.registerForDraggedTypes([Self.dragType, .fileURL])
         collectionView.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         collectionView.setDraggingSourceOperationMask([.copy], forLocal: false)
@@ -155,6 +157,10 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
         collectionView.onMarquee = { [weak self] phase, event in
             self?.handleMarquee(phase, event: event) ?? false
+        }
+        collectionView.onPerformDrag = { [weak self] info in
+            guard let self else { return false }
+            return self.performCollectionDrag(info)
         }
         collectionView.onHoverChange = { [weak self] in self?.refreshHover() }
         let doubleClick = NSClickGestureRecognizer(target: self, action: #selector(handleCollectionDoubleClick(_:)))
@@ -682,8 +688,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         }
         let entry = entries[indexPath.item]
         if mode == .tiles {
-            let item = FileTileItemView()
-            _ = item.view
+            guard let item = collectionView.makeItem(withIdentifier: FileTileItemView.identifier, for: indexPath) as? FileTileItemView else {
+                return FileTileItemView()
+            }
             item.configure(
                 entry: entry,
                 selected: selected.contains(entry.path),
@@ -697,8 +704,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
             item.setHovered(indexPath.item == hoveredRow)
             return item
         }
-        let item = FileIconItemView()
-        _ = item.view
+        guard let item = collectionView.makeItem(withIdentifier: FileIconItemView.identifier, for: indexPath) as? FileIconItemView else {
+            return FileIconItemView()
+        }
         item.configure(
             entry: entry,
             iconSize: gridIconSize,
@@ -1161,11 +1169,11 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         if item >= 0 && item < entries.count && entries[item].isDirectory
             && !Self.draggedPaths(draggingInfo).contains(entries[item].path) {
             if isNoOpMove(draggingInfo, destination: entries[item].path) { return [] }
+            draggingInfo.numberOfValidItemsForDrop = Self.draggedPaths(draggingInfo).count
             proposedDropOperation.pointee = .on
         } else {
             if let current = currentFolderPath, isNoOpMove(draggingInfo, destination: current) { return [] }
             proposedDropOperation.pointee = .before
-            proposedDropIndexPath.pointee = NSIndexPath(forItem: -1, inSection: 0)
         }
         return dragOperation(draggingInfo)
     }
@@ -1204,6 +1212,30 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         compactDragImages(session, source: collectionView, screenPoint: screenPoint)
     }
 
+    func collectionView(
+        _ collectionView: NSCollectionView,
+        draggingSession session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        dragOperation operation: NSDragOperation
+    ) {
+        // AppKit silently cancels `.on` drops onto folder items in this collection
+        // view (validateDrop says yes, then neither acceptDrop nor the view-level
+        // performDragOperation fires). If the session ended with no operation but
+        // the pointer is over a folder item here, complete the drop ourselves.
+        guard operation.rawValue == 0, let window = collectionView.window else { return }
+        let point = collectionView.convert(window.convertPoint(fromScreen: screenPoint), from: nil)
+        guard let indexPath = collectionView.indexPathForItem(at: point),
+              indexPath.section == 0, indexPath.item >= 0, indexPath.item < entries.count,
+              entries[indexPath.item].isDirectory else { return }
+        let pasteboard = session.draggingPasteboard
+        let paths = Self.paths(fromPasteboard: pasteboard)
+        guard !paths.isEmpty, !paths.contains(entries[indexPath.item].path) else { return }
+        let internalDrag = pasteboard.types?.contains(Self.dragType) ?? false
+        let copy = internalDrag ? NSEvent.modifierFlags.contains(.option) : true
+        if !copy, paths.allSatisfy({ PathTools.dirname($0) == entries[indexPath.item].path }) { return }
+        delegate?.fileListDrop(paths: paths, destination: entries[indexPath.item].path, copy: copy)
+    }
+
     /// AppKit's default drag image is a snapshot of every dragged row at full width,
     /// which buries the drop targets. Replace it with a small pile of icons under the
     /// pointer (AppKit adds the item-count badge); only the top few icons are drawn.
@@ -1234,10 +1266,20 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
 
     /// Paths carried by an internal drag (empty for drags from other apps).
     static func draggedPaths(_ info: NSDraggingInfo) -> Set<String> {
-        guard let json = info.draggingPasteboard.string(forType: dragType),
-              let data = json.data(using: .utf8),
-              let paths = try? JSONDecoder().decode([String].self, from: data) else { return [] }
-        return Set(paths)
+        Set(paths(fromPasteboard: info.draggingPasteboard))
+    }
+
+    /// Dragged file paths from a pasteboard: our JSON payload first, then file URLs.
+    static func paths(fromPasteboard pasteboard: NSPasteboard) -> [String] {
+        if let json = pasteboard.string(forType: dragType),
+           let data = json.data(using: .utf8),
+           let decoded = try? JSONDecoder().decode([String].self, from: data) {
+            return decoded
+        }
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            return urls.filter { $0.isFileURL }.map { $0.path }
+        }
+        return []
     }
 
     /// True only for a move (internal drag, no Option) whose every item already
@@ -1264,16 +1306,24 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         return .copy
     }
 
+    /// View-level drop for the icon grid. AppKit delivers `.before`/background drops
+    /// to the collection view's `performDragOperation` rather than the delegate's
+    /// `acceptDrop`, so resolve the folder item under the drop point here.
+    private func performCollectionDrag(_ info: NSDraggingInfo) -> Bool {
+        let point = collectionView.convert(info.draggingLocation, from: nil)
+        var destination: String?
+        if let indexPath = collectionView.indexPathForItem(at: point),
+           indexPath.section == 0, indexPath.item >= 0, indexPath.item < entries.count,
+           entries[indexPath.item].isDirectory,
+           !Self.draggedPaths(info).contains(entries[indexPath.item].path) {
+            destination = entries[indexPath.item].path
+        }
+        return performDrop(info, destination: destination)
+    }
+
     private func performDrop(_ info: NSDraggingInfo, destination: String?) -> Bool {
         let pasteboard = info.draggingPasteboard
-        var paths: [String] = []
-        if let json = pasteboard.string(forType: Self.dragType),
-           let data = json.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
-            paths = decoded
-        } else if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
-            paths = urls.filter { $0.isFileURL }.map { $0.path }
-        }
+        let paths = Self.paths(fromPasteboard: pasteboard)
         guard !paths.isEmpty else { return false }
         let internalDrag = pasteboard.types?.contains(Self.dragType) ?? false
         let copy = internalDrag ? NSEvent.modifierFlags.contains(.option) : true
@@ -1614,6 +1664,19 @@ final class IconCollectionView: NSCollectionView {
         onContext?(indexPathForItem(at: convert(event.locationInWindow, from: nil)), event)
         return nil
     }
+
+    /// Resolves a view-level drop (AppKit routes `.before`/background drops here
+    /// instead of the delegate's `acceptDrop`) to a destination folder, if any.
+    var onPerformDrag: ((NSDraggingInfo) -> Bool)?
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onPerformDrag != nil
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        onPerformDrag?(sender) ?? false
+    }
+
 }
 
 @MainActor
@@ -1809,6 +1872,7 @@ final class IconTileView: NSView {
     private var iconSize: CGFloat = 80
     private var hovering = false
     var onToggle: (() -> Void)?
+
     var isSelected = false {
         didSet {
             needsDisplay = true
@@ -1953,6 +2017,7 @@ final class TileGridItemView: NSView {
     private var hovering = false
     private var focused = false
     var onToggle: (() -> Void)?
+
     var isSelected = false {
         didSet {
             needsDisplay = true
