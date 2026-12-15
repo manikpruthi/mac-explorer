@@ -106,7 +106,7 @@ final class CommandBarView: ThemedView {
         pasteButton.toolTip = "Paste (⌘V)"
         renameButton.toolTip = "Rename (F2)"
         deleteButton.toolTip = "Delete (⌘⌫)"
-        undoButton.toolTip = "Undo Delete (⌘Z)"
+        undoButton.toolTip = "Undo (⌘Z)"
         restoreButton.toolTip = "Restore"
         emptyTrashButton.toolTip = "Empty Trash"
         sortButton.toolTip = "Sort"
@@ -125,6 +125,7 @@ final class CommandBarView: ThemedView {
         canPaste: Bool,
         canPin: Bool,
         canUndoDelete: Bool = false,
+        undoLabel: String? = nil,
         canRestore: Bool = false,
         canEmptyTrash: Bool = false,
         pinnedSelection: Bool,
@@ -163,6 +164,7 @@ final class CommandBarView: ThemedView {
         renameButton.isEnabled = canModify && selectionCount == 1
         deleteButton.isEnabled = canModify && selectionCount > 0
         undoButton.isEnabled = canUndoDelete
+        undoButton.toolTip = (undoLabel.map { "\($0) (⌘Z)" }) ?? "Undo (⌘Z)"
         restoreButton.isEnabled = canRestore && selectionCount > 0
         emptyTrashButton.isEnabled = canEmptyTrash
         restoreButton.isHidden = !canRestore

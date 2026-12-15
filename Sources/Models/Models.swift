@@ -306,6 +306,39 @@ struct DeletedItem: Codable, Hashable, Sendable {
     var date: Date
 }
 
+/// One completed move: the item now at `from` came from `to`'s original path —
+/// undoing moves it back to `to`.
+struct UndoMove: Codable, Hashable, Sendable {
+    var from: String
+    var to: String
+}
+
+/// The last mutating operation, for single-level Undo (⌘Z / Undo button).
+/// `moves` undo by moving back, `created` by moving to Trash, `trashed` by restoring.
+struct UndoRecord: Codable, Hashable, Sendable {
+    enum Kind: String, Codable, Sendable {
+        case move, copy, rename, create, extract, trash
+    }
+
+    var kind: Kind
+    var moves: [UndoMove] = []
+    var created: [String] = []
+    var trashed: [DeletedItem]?
+
+    var label: String {
+        switch kind {
+        case .move: return "Move"
+        case .copy: return "Copy"
+        case .rename: return "Rename"
+        case .create: return "New Item"
+        case .extract: return "Extract"
+        case .trash: return "Delete"
+        }
+    }
+
+    var isEmpty: Bool { moves.isEmpty && created.isEmpty && (trashed?.isEmpty ?? true) }
+}
+
 struct Preferences: Codable, Sendable {
     var theme: ThemePreference = .system
     var showHidden = false

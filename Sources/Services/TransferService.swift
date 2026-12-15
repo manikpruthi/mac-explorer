@@ -14,6 +14,8 @@ struct TransferOutcome: Sendable {
     var result: OpResult
     var remainingSources: [String]
     var cancelled: Bool
+    /// Completed (source, destination) pairs, in completion order — for Undo.
+    var moves: [UndoMove] = []
 }
 
 /// Copies or moves items one file at a time so a run can report progress and stop part-way.
@@ -38,6 +40,7 @@ enum TransferService {
     ) -> TransferOutcome {
         let targetRoot = URL(fileURLWithPath: destination).standardizedFileURL.path
         var created: [String] = []
+        var completedMoves: [UndoMove] = []
         var errors: [String] = []
         var remaining: [String] = []
         var cancelled = false
@@ -126,6 +129,7 @@ enum TransferService {
                     }
                 }
                 created.append(destinationPath)
+                completedMoves.append(UndoMove(from: destinationPath, to: job.resolved))
             } catch is Cancelled {
                 cancelled = true
                 if !destinationExisted { try? FileManager.default.removeItem(atPath: destinationPath) }
@@ -146,7 +150,7 @@ enum TransferService {
             paths: created,
             count: created.count
         )
-        return TransferOutcome(result: result, remainingSources: remaining, cancelled: cancelled)
+        return TransferOutcome(result: result, remainingSources: remaining, cancelled: cancelled, moves: completedMoves)
     }
 
     // MARK: - Items

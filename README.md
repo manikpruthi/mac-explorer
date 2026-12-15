@@ -25,7 +25,7 @@ views, Electron/Chromium components, or third-party dependencies.
   results (a search still running when you switch away is dropped). `⌘T`, `⌘W`, middle-click close, drag-out detach, tab context menu with “Move tab to new window”, `⌘N` windows.
 - **Navigation bar** with back/forward/up/refresh, clickable breadcrumbs, collapsed long paths, and
   an address bar that switches to edit mode with a single click (`⌘L`, `~` expansion).
-- **Windows 11 command bar** — New, Cut, Copy, Paste, Rename, Delete, Undo Delete, Sort, View,
+- **Windows 11 command bar** — New, Cut, Copy, Paste, Rename, Delete, Undo, Sort, View,
   Details, and an overflow menu with pin-to-Quick-access, theme, terminal, and About.
 - **File-aware Cut** from the toolbar, context menu, `⌘X`, and the macOS Edit menu; cut items stay
   dimmed until pasted.
@@ -116,7 +116,7 @@ views, Electron/Chromium components, or third-party dependencies.
   menu. Files are grouped by size, then by a 16 KB head hash, then confirmed with a full SHA-256, so
   only same-size candidates are ever read. Hard links and empty files are not reported. Results show
   each set with reclaimable space; **Select extra copies** marks all but the shortest-path copy, and
-  **Move to Trash** refuses to remove every copy of a set (Undo Delete restores them). Double-click
+  **Move to Trash** refuses to remove every copy of a set (Undo restores them). Double-click
   opens a file; **Show in folder** jumps to it.
 - **Quick Look** — press `Space` on a selected file to preview it in the system Quick Look panel,
   like Finder. `Space` or `Esc` closes it, arrow keys browse the folder, and `Enter` opens the
@@ -129,9 +129,11 @@ views, Electron/Chromium components, or third-party dependencies.
   when a very large folder hits the scan limit), Show in Finder,
   and Open in Terminal. On mounted network shares, **Delete** asks for confirmation before
   permanently deleting the selected items. With a mixed selection, local items go to Trash and
-  remain eligible for **Undo Delete**, which restores the last Trash operation (single level) from the
-  command bar, the file context menu, or `⌘Z`; it stays available across launches while the trashed
-  files still exist, and disables after a permanent-only delete or when the Trash copies are gone. The
+  remain eligible for **Undo**, which reverses the last operation — a move (drag or cut-paste) moves
+  back, a copy/extract/new item goes to Trash, a rename renames back, a Trash delete restores —
+  from the command bar, the file context menu, or `⌘Z` (labelled by action, e.g. “Undo Move”);
+  single level, persisted across launches while the affected files still exist, and cleared by a
+  permanent delete or Empty Trash. The
   context menu also offers **Open with**, including a compatible-app submenu (the current default
   is checked) and an “Other…” application chooser. Its **Always open .ext files with** submenu
   changes the system-wide default app for that file type, like Finder’s Get Info › Change All,
@@ -237,7 +239,7 @@ declared in `Resources/Info.plist`.
 | `⌘⇧N` | New folder (opens straight into rename) |
 | `F2` | Rename |
 | `⌘⌫` or `Delete` | Move to Trash |
-| `⌘Z` | Undo Delete (restore the last Trash operation) |
+| `⌘Z` | Undo last operation (move/copy/rename/delete/create/extract) |
 | `Backspace` (nothing selected) | Go back / up one folder |
 | `⇧Delete` | Delete permanently (with confirmation) |
 | `⌘I` | Properties |
@@ -308,8 +310,8 @@ used.
 - `Sources/Services/IconService.swift` — per-type `NSWorkspace` icons for documents (per-path for
   apps, folders, and extensionless files), Retina-scale Quick Look thumbnails, bounded
   `NSCache` storage, and inset Dock icon rendering.
-- `Sources/Services/AppStore.swift` — persisted preferences, pins, recents, window state, and the
-  last Trash receipt (`lastDeleted`) used by Undo Delete, under
+- `Sources/Services/AppStore.swift` — persisted preferences, pins, recents, window state, the
+  last Trash receipt (`lastDeleted`), and the last operation (`lastUndo`) used by Undo, under
   `~/Library/Application Support/Mac Explorer`. Writes are debounced and done off the main thread,
   with a synchronous flush on quit.
 - `Sources/UI/` — programmatic AppKit: window chrome, tabs, navigation/command/status bars, sidebar,

@@ -313,7 +313,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         commandBar.onPaste = { [weak self] in self?.pasteIntoCurrent() }
         commandBar.onRename = { [weak self] in self?.beginRename() }
         commandBar.onDelete = { [weak self] in self?.trashSelection() }
-        commandBar.onUndoDelete = { [weak self] in self?.undoDelete() }
+        commandBar.onUndoDelete = { [weak self] in self?.performUndo() }
         commandBar.onRestore = { [weak self] in self?.restoreSelectedItems() }
         commandBar.onEmptyTrash = { [weak self] in self?.emptyTrashBin() }
         commandBar.onSort = { [weak self] key, dir in self?.setSort(key, dir) }
@@ -449,7 +449,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             canModify: !tab.location.isArchive && (tab.location.writePath != nil || tab.isSearching),
             canPaste: tab.location.writePath != nil && !clipboard.paths.isEmpty && !tab.isSearching,
             canPin: !folders.isEmpty && !tab.location.isArchive,
-            canUndoDelete: canUndoDelete,
+            canUndoDelete: canUndo,
+            undoLabel: undoLabel,
             canRestore: tab.selected.count > 0 && isTrashLocation(),
             canEmptyTrash: isTrashLocation(),
             pinnedSelection: !folders.isEmpty && folders.allSatisfy { store.isPinned($0.path) },
@@ -1536,6 +1537,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         if self.overlay === overlay { dismissOverlay() }
         PasteboardService.finishCut(plan, remaining: outcome.remainingSources)
         clipboard = PasteboardService.current()
+        if !outcome.moves.isEmpty {
+            store.lastUndo = plan.cut
+                ? UndoRecord(kind: .move, moves: outcome.moves)
+                : UndoRecord(kind: .copy, created: outcome.result.paths ?? [])
+            store.save()
+        }
         if outcome.cancelled {
             showToast(plan.cut ? "Move cancelled" : "Copy cancelled")
         } else if let count = outcome.result.count, count > 0 {
@@ -1594,6 +1601,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         transferStopFlag = nil
         if self.overlay === overlay { dismissOverlay() }
         let result = outcome.result
+        if !outcome.moves.isEmpty {
+            store.lastUndo = copy
+                ? UndoRecord(kind: .copy, created: result.paths ?? [])
+                : UndoRecord(kind: .move, moves: outcome.moves)
+            store.save()
+        }
         if outcome.cancelled {
             showToast(copy ? "Copy cancelled" : "Move cancelled")
         } else if let count = result.count, count > 0 {
@@ -1628,6 +1641,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             showToast(result.error ?? "Could not create the item.", isError: true)
             return
         }
+        store.lastUndo = UndoRecord(kind: .create, created: [path])
+        store.save()
         refreshOperationOrigin(origin, selection: [path], rename: rename)
     }
 
@@ -1646,12 +1661,16 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let origin = operationOrigin
         Task.detached(priority: .userInitiated) { [weak self] in
             let result = FileService.rename(entry.path, to: name)
-            await self?.finishRename(result, origin: origin)
+            await self?.finishRename(result, oldPath: entry.path, origin: origin)
         }
     }
 
-    private func finishRename(_ result: OpResult, origin: OperationOrigin) {
+    private func finishRename(_ result: OpResult, oldPath: String, origin: OperationOrigin) {
         if result.ok, let path = result.path {
+            if path != oldPath {
+                store.lastUndo = UndoRecord(kind: .rename, moves: [UndoMove(from: path, to: oldPath)])
+                store.save()
+            }
             refreshOperationOrigin(origin, selection: [path])
         } else {
             showToast(result.error ?? "Could not rename this item.", isError: true)
@@ -1711,6 +1730,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         let removed = permanent?.count ?? 0
         if !trashed.isEmpty || removed > 0 {
             store.lastDeleted = trashed.isEmpty ? nil : trashed
+            // A permanent deletion in the same operation is not undoable; the
+            // trashed part still is. Pure permanent deletes clear the record.
+            store.lastUndo = trashed.isEmpty ? nil : UndoRecord(kind: .trash, trashed: trashed)
             store.save()
         }
         var messages: [String] = []
@@ -1745,32 +1767,147 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         refreshOperationOrigin(origin, selection: [])
     }
 
-    private var canUndoDelete: Bool {
-        store.lastDeleted?.isEmpty == false
+    private var canUndo: Bool {
+        if let record = store.lastUndo, !record.isEmpty { return true }
+        return store.lastDeleted?.isEmpty == false
     }
 
-    private func undoDelete() {
-        guard canUndoDelete, let items = store.lastDeleted else {
-            showToast("Nothing to undo", isError: true)
-            return
-        }
-        let trashPaths = items.map(\.trashPath)
+    /// Label for the Undo affordances, e.g. "Undo Move"; nil when nothing to undo.
+    private var undoLabel: String? {
+        if let record = store.lastUndo, !record.isEmpty { return "Undo \(record.label)" }
+        return store.lastDeleted?.isEmpty == false ? "Undo Delete" : nil
+    }
+
+    private func performUndo() {
+        guard transferTask == nil else { return }
         let origin = operationOrigin
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let result = FileService.restoreItems(trashPaths)
-            await self?.finishUndoDelete(result, origin: origin)
+        if let record = store.lastUndo, !record.isEmpty {
+            undoRecord(record, origin: origin)
+        } else if let items = store.lastDeleted, !items.isEmpty {
+            // Pre-unified state (should not normally happen; load() synthesizes a record).
+            undoRecord(UndoRecord(kind: .trash, trashed: items), origin: origin)
+        } else {
+            showToast("Nothing to undo", isError: true)
         }
     }
 
-    private func finishUndoDelete(_ result: OpResult, origin: OperationOrigin) {
-        if let count = result.count, count > 0 {
-            showToast("Restored \(FormatTools.plural(count, "item"))")
+    private func undoRecord(_ record: UndoRecord, origin: OperationOrigin) {
+        let stopFlag = TransferStopFlag()
+        let overlay: TransferOverlay?
+        switch record.kind {
+        case .move, .rename:
+            overlay = TransferOverlay(move: true, sources: record.moves.map(\.from), destination: PathTools.dirname(record.moves.first?.to ?? ""))
+            overlay?.onCancel = { stopFlag.stop() }
+        case .copy, .create, .extract:
+            overlay = TransferOverlay(move: false, sources: record.created, destination: PathTools.dirname(record.created.first ?? ""))
+            overlay?.onCancel = { stopFlag.stop() }
+        case .trash:
+            overlay = nil
+        }
+        if let overlay {
+            transferStopFlag = stopFlag
+            presentOverlay(overlay)
+        }
+        transferTask = Task.detached(priority: .userInitiated) { [weak self, overlay] in
+            let done = Self.executeUndo(record, isCancelled: { stopFlag.isStopped }, progress: { progress in
+                Task { @MainActor [weak overlay] in overlay?.update(progress) }
+            })
+            await self?.finishUndo(done, record: record, origin: origin, overlay: overlay)
+        }
+    }
+
+    /// Runs the inverse of `record` off the main thread. Returns the record with
+    /// only the entries that could not be undone (still to retry), plus errors.
+    private nonisolated static func executeUndo(
+        _ record: UndoRecord,
+        isCancelled: @escaping @Sendable () -> Bool,
+        progress: @escaping @Sendable (TransferProgress) -> Void = { _ in }
+    ) -> (remaining: UndoRecord?, result: OpResult, cancelled: Bool) {
+        switch record.kind {
+        case .move, .rename:
+            // Group by original parent; move each group back with the transfer engine.
+            var remainingMoves: [UndoMove] = []
+            var created: [String] = []
+            var errors: [String] = []
+            var cancelled = false
+            let byParent = Dictionary(grouping: record.moves, by: { PathTools.dirname($0.to) })
+            for (parent, group) in byParent.sorted(by: { $0.key < $1.key }) {
+                if isCancelled() {
+                    cancelled = true
+                    remainingMoves.append(contentsOf: group)
+                    continue
+                }
+                let outcome = TransferService.run(
+                    sources: group.map(\.from),
+                    into: parent,
+                    move: true,
+                    isCancelled: isCancelled,
+                    progress: progress
+                )
+                created.append(contentsOf: outcome.result.paths ?? [])
+                if outcome.cancelled { cancelled = true }
+                if let error = outcome.result.error { errors.append(error) }
+                // Pairs that did not complete stay undoable.
+                let doneFrom = Set(outcome.moves.map(\.from))
+                remainingMoves.append(contentsOf: group.filter { !doneFrom.contains($0.from) })
+            }
+            let result = OpResult(
+                ok: errors.isEmpty,
+                error: errors.isEmpty ? nil : errors.joined(separator: " · "),
+                path: nil, paths: created, count: created.count
+            )
+            let remaining = remainingMoves.isEmpty ? nil : UndoRecord(kind: record.kind, moves: remainingMoves)
+            return (remaining, result, cancelled)
+        case .copy, .create, .extract:
+            let existing = record.created.filter { FileService.exists($0) }
+            let receipt = FileService.trashWithReceipt(existing)
+            let trashedCount = receipt.items.count
+            var errors: [String] = []
+            if let error = receipt.result.error { errors.append(error) }
+            let remainingCreated = existing.filter { FileService.exists($0) }
+            let result = OpResult(
+                ok: errors.isEmpty,
+                error: errors.isEmpty ? nil : errors.joined(separator: " · "),
+                path: nil, paths: nil, count: trashedCount
+            )
+            let remaining = remainingCreated.isEmpty ? nil : UndoRecord(kind: record.kind, created: remainingCreated)
+            return (remaining, result, isCancelled())
+        case .trash:
+            let items = record.trashed ?? []
+            let result = FileService.restoreItems(items.map(\.trashPath))
+            let remainingItems = items.filter { FileService.exists($0.trashPath) }
+            let remaining = remainingItems.isEmpty ? nil : UndoRecord(kind: .trash, trashed: remainingItems)
+            return (remaining, result, false)
+        }
+    }
+
+    private func finishUndo(
+        _ done: (remaining: UndoRecord?, result: OpResult, cancelled: Bool),
+        record: UndoRecord,
+        origin: OperationOrigin,
+        overlay: TransferOverlay?
+    ) {
+        transferTask = nil
+        transferStopFlag = nil
+        if let overlay, self.overlay === overlay { dismissOverlay() }
+        let result = done.result
+        if done.cancelled {
+            showToast("Undo cancelled")
+        } else if let count = result.count, count > 0 {
+            switch record.kind {
+            case .move: showToast("Moved \(FormatTools.plural(count, "item")) back")
+            case .rename: showToast("Renamed back")
+            case .copy, .create, .extract: showToast("Removed \(FormatTools.plural(count, "item"))")
+            case .trash: showToast("Restored \(FormatTools.plural(count, "item"))")
+            }
         }
         if !result.ok, let error = result.error {
             showToast(error, isError: true)
         }
-        let remaining = (store.lastDeleted ?? []).filter { FileService.exists($0.trashPath) }
-        store.lastDeleted = remaining.isEmpty ? nil : remaining
+        store.lastUndo = done.remaining
+        if record.kind == .trash {
+            store.lastDeleted = done.remaining?.trashed
+        }
         store.save()
         refreshOperationOrigin(origin, selection: [])
         updateSelectionDependentUI()
@@ -1796,6 +1933,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     private func finishRemove(_ result: OpResult, origin: OperationOrigin) {
         store.lastDeleted = nil
+        store.lastUndo = nil
         store.save()
         if let count = result.count, count > 0 {
             showToast("Deleted \(FormatTools.plural(count, "item")) permanently")
@@ -1850,6 +1988,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     private func finishEmptyTrash(_ result: OpResult, origin: OperationOrigin) {
         store.lastDeleted = nil
+        store.lastUndo = nil
         store.save()
         if let count = result.count, count > 0 {
             showToast("Emptied Trash")
@@ -1984,6 +2123,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     private func finishExtract(_ result: OpResult, destination: String, origin: OperationOrigin) {
         if result.ok, let path = result.path {
+            store.lastUndo = UndoRecord(kind: .extract, created: [path])
+            store.save()
             showToast("Extracted to “\(PathTools.basename(path))”")
             refreshOperationOrigin(origin, selection: destination == origin.location.writePath ? [path] : nil)
         } else {
@@ -2194,8 +2335,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             switch chars {
             case "z":
                 guard !shift else { return false }
-                if canUndoDelete {
-                    undoDelete()
+                if canUndo {
+                    performUndo()
                     return true
                 }
                 return false
@@ -2747,12 +2888,12 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         if writable {
             menu.addItem(makeMenuItem(
-                "Undo Delete",
+                undoLabel ?? "Undo",
                 icon: "arrow.uturn.backward",
                 key: "z",
-                enabled: canUndoDelete
+                enabled: canUndo
             ) { [weak self] in
-                self?.undoDelete()
+                self?.performUndo()
             })
         }
         if isTrashLocation() {
@@ -3324,17 +3465,17 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             report(false, "cut + paste move", "copy missing")
         }
 
-        report(!canUndoDelete, "undo delete disabled before any trash")
+        report(store.lastUndo?.kind != .trash, "undo delete disabled before any trash")
         if let victim = visibleEntries().first(where: { $0.name == "alpha.txt" && !$0.isDirectory }) {
             let originalPath = victim.path
             activeTab.selected = [originalPath]
             activeTab.focusedPath = originalPath
             updateSelectionDependentUI()
             trashSelection()
-            let recorded = await waitUntil { !FileService.exists(originalPath) && self.canUndoDelete }
+            let recorded = await waitUntil { !FileService.exists(originalPath) && self.canUndo }
             report(recorded, "trash records undo state")
-            undoDelete()
-            let restored = await waitUntil { FileService.exists(originalPath) && !self.canUndoDelete }
+            performUndo()
+            let restored = await waitUntil { FileService.exists(originalPath) && !self.canUndo }
             report(restored, "undo delete restores item")
         } else {
             report(false, "trash records undo state", "alpha.txt missing")
@@ -3362,11 +3503,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 collectClipped("network delete confirmation")
                 (overlay as? ConfirmOverlay)?.triggerConfirm()
                 let removed = await waitUntil {
-                    !FileService.exists(remote.path) && !FileService.exists(local.path) && self.canUndoDelete
+                    !FileService.exists(remote.path) && !FileService.exists(local.path) && self.canUndo
                 }
                 report(removed, "mixed delete removes network file and trashes local file")
-                undoDelete()
-                let restored = await waitUntil { FileService.exists(local.path) && !self.canUndoDelete }
+                performUndo()
+                let restored = await waitUntil { FileService.exists(local.path) && !self.canUndo }
                 report(restored && !FileService.exists(remote.path), "undo restores only the local file")
                 _ = await waitUntil { !self.activeTab.loading }
             } catch {
@@ -3632,7 +3773,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     @objc func closeTabAction(_ sender: Any?) { closeTab(index: activeIndex) }
     @objc func newFolderAction(_ sender: Any?) { createFolder() }
     @objc func deleteAction(_ sender: Any?) { trashSelection() }
-    @objc func undoDeleteAction(_ sender: Any?) { undoDelete() }
+    @objc func undoDeleteAction(_ sender: Any?) { performUndo() }
     @objc func deletePermanentlyAction(_ sender: Any?) { confirmPermanentDelete() }
     @objc func restoreAction(_ sender: Any?) { restoreSelectedItems() }
     @objc func restoreSelectedAction(_ sender: Any?) { restoreSelectedItems() }
@@ -3694,7 +3835,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case #selector(cut(_:)), #selector(deleteAction(_:)), #selector(deletePermanentlyAction(_:)):
             return !activeTab.location.isArchive && !activeTab.selected.isEmpty
         case #selector(undoDeleteAction(_:)):
-            return canUndoDelete
+            return canUndo
         case #selector(restoreAction(_:)), #selector(restoreSelectedAction(_:)):
             return isTrashLocation() && !activeTab.selected.isEmpty
         case #selector(emptyTrashAction(_:)):

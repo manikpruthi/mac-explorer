@@ -1209,6 +1209,9 @@ final class FileListView: NSView, NSTableViewDataSource, NSTableViewDelegate, NS
         willBeginAt screenPoint: NSPoint,
         forItemsAt indexPaths: Set<IndexPath>
     ) {
+        // Folder drops here are completed in draggingSession:endedAt (AppKit gives
+        // them no operation), so don't bounce the drag image back to its item first.
+        session.animatesToStartingPositionsOnCancelOrFail = false
         compactDragImages(session, source: collectionView, screenPoint: screenPoint)
     }
 

@@ -7,13 +7,15 @@ private struct PersistedState: Codable {
     var recent: [RecentItem]
     var session: PersistedSession?
     var lastDeleted: [DeletedItem]?
+    var lastUndo: UndoRecord?
 
-    init(preferences: Preferences, pinned: [String]?, recent: [RecentItem], session: PersistedSession?, lastDeleted: [DeletedItem]?) {
+    init(preferences: Preferences, pinned: [String]?, recent: [RecentItem], session: PersistedSession?, lastDeleted: [DeletedItem]?, lastUndo: UndoRecord? = nil) {
         self.preferences = preferences
         self.pinned = pinned
         self.recent = recent
         self.session = session
         self.lastDeleted = lastDeleted
+        self.lastUndo = lastUndo
     }
 
     init(from decoder: Decoder) throws {
@@ -23,6 +25,7 @@ private struct PersistedState: Codable {
         recent = (try? container.decode([RecentItem].self, forKey: .recent)) ?? []
         session = try? container.decode(PersistedSession.self, forKey: .session)
         lastDeleted = try? container.decode([DeletedItem].self, forKey: .lastDeleted)
+        lastUndo = try? container.decode(UndoRecord.self, forKey: .lastUndo)
     }
 }
 
@@ -35,6 +38,8 @@ final class AppStore {
     var recent: [RecentItem] = []
     var session: PersistedSession?
     var lastDeleted: [DeletedItem]?
+    /// The last mutating operation (move/copy/rename/create/extract/trash), for Undo.
+    var lastUndo: UndoRecord?
 
     private let stateURL: URL
     private let writeQueue = DispatchQueue(label: "tools.macexplorer.state-writer", qos: .utility)
@@ -67,6 +72,21 @@ final class AppStore {
         session = state.session
         lastDeleted = state.lastDeleted?.filter { FileManager.default.fileExists(atPath: $0.trashPath) }
         if lastDeleted?.isEmpty == true { lastDeleted = nil }
+        lastUndo = state.lastUndo.flatMap(Self.sanitizedUndo)
+        // Pre-unified state: no lastUndo recorded, but a Trash receipt exists.
+        if lastUndo == nil, let lastDeleted {
+            lastUndo = UndoRecord(kind: .trash, trashed: lastDeleted)
+        }
+    }
+
+    /// Drops undo entries whose items no longer exist (deleted/moved outside the app).
+    private static func sanitizedUndo(_ record: UndoRecord) -> UndoRecord? {
+        var record = record
+        record.moves = record.moves.filter { FileManager.default.fileExists(atPath: $0.from) }
+        record.created = record.created.filter { FileManager.default.fileExists(atPath: $0) }
+        record.trashed = record.trashed?.filter { FileManager.default.fileExists(atPath: $0.trashPath) }
+        if record.trashed?.isEmpty == true { record.trashed = nil }
+        return record.isEmpty ? nil : record
     }
 
     /// Coalesces bursts of changes into one write, off the main thread.
@@ -93,7 +113,8 @@ final class AppStore {
             pinned: pinned,
             recent: recent,
             session: session,
-            lastDeleted: lastDeleted
+            lastDeleted: lastDeleted,
+            lastUndo: lastUndo
         )
         guard let data = try? JSONEncoder().encode(state) else { return }
         let url = stateURL
