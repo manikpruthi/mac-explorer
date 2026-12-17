@@ -841,9 +841,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
 
     // MARK: - Loading
 
-    private nonisolated static func loadListing(_ path: String) -> ListingOutcome {
+    private nonisolated static func loadListing(_ path: String, preservingPath: Bool) -> ListingOutcome {
         do {
-            let listing = try FileService.readDirectory(path)
+            let listing = try FileService.readDirectory(path, preservingPath: preservingPath)
             return ListingOutcome(listing: listing, message: nil, denied: false, missing: false)
         } catch {
             let ns = error as NSError
@@ -880,13 +880,35 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         tab.pathError = nil
         tab.permissionError = false
         render()
+        let pinned = store.isPinned(path)
         Task.detached(priority: .userInitiated) { [weak self] in
-            let outcome = Self.loadListing(path)
-            await self?.applyListing(outcome, token: token, path: path)
+            var outcome = Self.loadListing(path, preservingPath: pinned)
+            let volumeLink = pinned && outcome.listing == nil && !outcome.denied && FileService.isVolumeSymlink(path)
+            if volumeLink {
+                await self?.showPinnedReconnectNotice(token: token, path: path)
+                // macOS can announce the mount before the reconnect watcher updates the link.
+                // Give that watcher one polling cycle, without blocking the UI or opening another share.
+                for delay in [1, 2, 4, 8, 15, 15, 20] {
+                    try? await Task.sleep(for: .seconds(delay))
+                    guard await self?.isCurrentListing(token, path: path) == true else { return }
+                    outcome = Self.loadListing(path, preservingPath: true)
+                    if outcome.listing != nil || outcome.denied { break }
+                }
+            }
+            await self?.applyListing(outcome, token: token, path: path, unavailableVolumeLink: volumeLink)
         }
     }
 
-    private func applyListing(_ outcome: ListingOutcome, token: UUID, path: String) {
+    private func isCurrentListing(_ token: UUID, path: String) -> Bool {
+        token == listingToken && activeTab.location.readPath == path
+    }
+
+    private func showPinnedReconnectNotice(token: UUID, path: String) {
+        guard isCurrentListing(token, path: path) else { return }
+        showToast("Waiting for the pinned folder’s drive to reconnect…")
+    }
+
+    private func applyListing(_ outcome: ListingOutcome, token: UUID, path: String, unavailableVolumeLink: Bool) {
         guard token == listingToken, activeTab.location.readPath == path else { return }
         let tab = activeTab
         tab.loading = false
@@ -908,6 +930,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 message = path == systemInfo.trashPath
                     ? "macOS protects the Trash from third-party apps. Mac Explorer needs Full Disk Access permission in System Settings → Privacy & Security to browse Trash here."
                     : "You don’t have permission to access this folder. Grant Full Disk Access if this is a protected location."
+            } else if unavailableVolumeLink {
+                message = "The drive for this pinned folder isn’t available. Reconnect it and try again. The pin is still saved."
             } else if outcome.missing {
                 message = "This folder can’t be found. It may have been moved or deleted."
             }
@@ -999,6 +1023,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     private func navigateToPath(_ rawPath: String) {
         let path = PathTools.expand(rawPath, home: systemInfo.home)
         guard !path.isEmpty else { return }
+        if store.isPinned(path) {
+            // Let asynchronous listing handle reconnects, retaining the original pin.
+            navigate(to: .fs(path: path))
+            return
+        }
         let resolved = URL(fileURLWithPath: path).standardizedFileURL.path
         guard FileService.exists(resolved) else {
             showToast("Can’t find “\(path)”. Check the spelling and try again.", isError: true)

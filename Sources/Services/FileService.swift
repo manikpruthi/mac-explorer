@@ -153,8 +153,17 @@ enum FileService {
 
     // MARK: - Listing
 
-    static func readDirectory(_ target: String) throws -> DirListing {
-        let resolved = URL(fileURLWithPath: target).standardizedFileURL.path
+    /// Reads the link itself, even when its target volume isn't mounted.
+    static func isVolumeSymlink(_ path: String, volumesRoot: String = "/Volumes") -> Bool {
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return false }
+        let absolute = target.hasPrefix("/") ? target : (PathTools.dirname(path) as NSString).appendingPathComponent(target)
+        let root = (volumesRoot as NSString).standardizingPath
+        return (absolute as NSString).standardizingPath.hasPrefix(root + "/")
+    }
+
+    static func readDirectory(_ target: String, preservingPath: Bool = false) throws -> DirListing {
+        // Pinned paths are the user's stable entry points, not the current targets of their symlinks.
+        let resolved = preservingPath ? target : URL(fileURLWithPath: target).standardizedFileURL.path
         let names = try FileManager.default.contentsOfDirectory(atPath: resolved)
         let collector = EntryCollector(count: names.count)
 
