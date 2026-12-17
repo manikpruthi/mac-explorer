@@ -59,19 +59,19 @@ enum SelfTest {
         }
 
         // Use local directories to model the SMB share being remounted under a new name.
-        let volumes = root.appendingPathComponent("Volumes")
+        let simulatedVolumes = root.appendingPathComponent("Volumes")
         let pin = root.appendingPathComponent("Projects")
-        let firstMount = volumes.appendingPathComponent("share/Projects")
-        let secondMount = volumes.appendingPathComponent("share-1/Projects")
+        let firstMount = simulatedVolumes.appendingPathComponent("share/Projects")
+        let secondMount = simulatedVolumes.appendingPathComponent("share-1/Projects")
         try? fm.createDirectory(at: firstMount, withIntermediateDirectories: true)
         try? fm.createDirectory(at: secondMount, withIntermediateDirectories: true)
         try? Data().write(to: secondMount.appendingPathComponent("reconnected.txt"))
         try? fm.createSymbolicLink(at: pin, withDestinationURL: firstMount)
         check("pinned listing keeps the link path", (try? FileService.readDirectory(pin.path, preservingPath: true))?.path == pin.path)
         try? fm.removeItem(at: firstMount)
-        check("offline share remains a volume link", FileService.isVolumeSymlink(pin.path, volumesRoot: volumes.path))
+        check("offline share remains a volume link", FileService.isVolumeSymlink(pin.path, volumesRoot: simulatedVolumes.path))
         check("offline pinned directory reports a failed listing", (try? FileService.readDirectory(pin.path, preservingPath: true)) == nil)
-        check("ordinary path does not retry as a volume link", !FileService.isVolumeSymlink(alpha.path, volumesRoot: volumes.path))
+        check("ordinary path does not retry as a volume link", !FileService.isVolumeSymlink(alpha.path, volumesRoot: simulatedVolumes.path))
         try? fm.removeItem(at: pin)
         try? fm.createSymbolicLink(at: pin, withDestinationURL: secondMount)
         check("existing pin lists the new mount without re-pinning",
