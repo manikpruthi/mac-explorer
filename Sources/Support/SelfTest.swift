@@ -53,10 +53,36 @@ enum SelfTest {
             check("readDirectory returns all entries", listing.entries.count == 4, "\(listing.entries.count)")
             check("readDirectory classifies folders", listing.entries.first(where: { $0.name == "Alpha" })?.isDirectory == true)
             check("readDirectory classifies text", listing.entries.first(where: { $0.name == "note.txt" })?.kind == .text)
+            check("readDirectory returns file size", listing.entries.first(where: { $0.name == "note.txt" })?.size == 5)
             check("readDirectory parent", listing.parent == PathTools.dirname(root.path))
         } else {
             check("readDirectory returns listing", false)
         }
+
+        // Verify bulk readDirectory handles symlinks to directories, files, and broken targets.
+        let symlinkRoot = root.appendingPathComponent("symlinks")
+        let targetDir = symlinkRoot.appendingPathComponent("TargetDir")
+        let targetFile = symlinkRoot.appendingPathComponent("target.bin")
+        try? fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        try? Data(repeating: 7, count: 12).write(to: targetFile)
+        try? fm.createSymbolicLink(at: symlinkRoot.appendingPathComponent("linkToDir"), withDestinationURL: targetDir)
+        try? fm.createSymbolicLink(at: symlinkRoot.appendingPathComponent("linkToFile"), withDestinationURL: targetFile)
+        try? fm.createSymbolicLink(atPath: symlinkRoot.appendingPathComponent("brokenLink").path, withDestinationPath: "/nonexistent/mac-explorer-target")
+        if let symListing = try? FileService.readDirectory(symlinkRoot.path) {
+            let dirLink = symListing.entries.first(where: { $0.name == "linkToDir" })
+            let fileLink = symListing.entries.first(where: { $0.name == "linkToFile" })
+            let broken = symListing.entries.first(where: { $0.name == "brokenLink" })
+            check("readDirectory resolves symlink to folder", dirLink?.isSymlink == true && dirLink?.isDirectory == true)
+            check("readDirectory resolves symlink to file size", fileLink?.isSymlink == true && fileLink?.isDirectory == false && fileLink?.size == 12)
+            check("readDirectory keeps broken symlink", broken?.isSymlink == true && broken?.isDirectory == false)
+        } else {
+            check("readDirectory symlink listing succeeds", false)
+        }
+
+        check("thumbnail sizes share one canonical bucket",
+              IconService.normalizedThumbnailSize(256) == IconService.canonicalThumbnailSize
+                  && IconService.normalizedThumbnailSize(300) == IconService.canonicalThumbnailSize
+                  && IconService.normalizedThumbnailSize(480) == IconService.canonicalThumbnailSize)
 
         // Use local directories to model the SMB share being remounted under a new name.
         let simulatedVolumes = root.appendingPathComponent("Volumes")

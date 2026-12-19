@@ -2,27 +2,6 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-private final class EntryCollector: @unchecked Sendable {
-    private let lock = NSLock()
-    private var values: [FileEntry?]
-
-    init(count: Int) {
-        values = Array(repeating: nil, count: count)
-    }
-
-    func set(_ entry: FileEntry?, at index: Int) {
-        lock.lock()
-        values[index] = entry
-        lock.unlock()
-    }
-
-    func all() -> [FileEntry] {
-        lock.lock()
-        defer { lock.unlock() }
-        return values.compactMap { $0 }
-    }
-}
-
 struct PasteOutcome: Sendable {
     var result: OpResult
     var remainingSources: [String]
@@ -161,20 +140,74 @@ enum FileService {
         return (absolute as NSString).standardizingPath.hasPrefix(root + "/")
     }
 
+    private static let listingResourceKeys: [URLResourceKey] = [
+        .nameKey,
+        .isDirectoryKey,
+        .isSymbolicLinkKey,
+        .fileSizeKey,
+        .contentModificationDateKey,
+        .creationDateKey,
+    ]
+    private static let listingResourceKeySet = Set(listingResourceKeys)
+
     static func readDirectory(_ target: String, preservingPath: Bool = false) throws -> DirListing {
         // Pinned paths are the user's stable entry points, not the current targets of their symlinks.
         let resolved = preservingPath ? target : URL(fileURLWithPath: target).standardizedFileURL.path
-        let names = try FileManager.default.contentsOfDirectory(atPath: resolved)
-        let collector = EntryCollector(count: names.count)
+        // Enumerate through the symlink target so Foundation's bulk getattrlistbulk call succeeds,
+        // while keeping `resolved` as the reported listing path and entry parent.
+        let enumerationURL = preservingPath
+            ? URL(fileURLWithPath: resolved).resolvingSymlinksInPath()
+            : URL(fileURLWithPath: resolved, isDirectory: true)
+        // Fetch metadata in bulk (getattrlistbulk under the hood) so SMB shares avoid N+1 lstat round trips.
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: enumerationURL,
+            includingPropertiesForKeys: listingResourceKeys,
+            options: []
+        )
+        var entries: [FileEntry] = []
+        entries.reserveCapacity(urls.count)
+        let base = resolved as NSString
+        let epoch = Date(timeIntervalSince1970: 0)
 
-        DispatchQueue.concurrentPerform(iterations: names.count) { i in
-            let name = names[i]
-            let fullPath = (resolved as NSString).appendingPathComponent(name)
-            collector.set(entry(name: name, path: fullPath), at: i)
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: listingResourceKeySet)
+            let name = values?.name ?? url.lastPathComponent
+            let fullPath = base.appendingPathComponent(name)
+            let isSymlink = values?.isSymbolicLink ?? false
+
+            let isDirectory: Bool
+            let size: Int64
+            let modified: Date
+            let created: Date
+
+            if isSymlink, let targetInfo = statInfo(fullPath) {
+                isDirectory = targetInfo.isDirectory
+                size = targetInfo.size
+                modified = targetInfo.modified
+                created = targetInfo.created
+            } else {
+                let dirFlag = values?.isDirectory ?? false
+                isDirectory = dirFlag
+                size = dirFlag ? 0 : Int64(values?.fileSize ?? 0)
+                modified = values?.contentModificationDate ?? epoch
+                created = values?.creationDate ?? epoch
+            }
+
+            entries.append(FileEntry(
+                name: name,
+                path: fullPath,
+                isDirectory: isDirectory,
+                isSymlink: isSymlink,
+                size: size,
+                modified: modified,
+                created: created,
+                kind: FileKinds.kind(name, isDirectory: isDirectory),
+                hidden: name.hasPrefix(".")
+            ))
         }
 
         let parent = resolved == "/" ? nil : PathTools.dirname(resolved)
-        return DirListing(path: resolved, parent: parent, entries: collector.all())
+        return DirListing(path: resolved, parent: parent, entries: entries)
     }
 
     // MARK: - Search

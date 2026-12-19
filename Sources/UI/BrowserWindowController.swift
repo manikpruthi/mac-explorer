@@ -91,6 +91,57 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         var message: String?
         var denied: Bool
         var missing: Bool
+        var notDirectory: Bool = false
+    }
+
+    // Bounded LRU-ish cache of recent folder listings so Back/Forward, tab switches,
+    // and revisits over SMB paint immediately while a background refresh revalidates.
+    private static let listingCacheMaxFolders = 24
+    private static let listingCacheMaxEntries = 5_000
+    private var listingCache: [String: [FileEntry]] = [:]
+    private var listingCacheOrder: [String] = []
+    private var listingCacheEntryCount = 0
+
+    private func cachedListing(for path: String) -> [FileEntry]? {
+        guard let entries = listingCache[path] else { return nil }
+        if let index = listingCacheOrder.firstIndex(of: path) {
+            listingCacheOrder.remove(at: index)
+            listingCacheOrder.append(path)
+        }
+        return entries
+    }
+
+    private func storeCachedListing(_ entries: [FileEntry], for path: String) {
+        if entries.count > Self.listingCacheMaxEntries {
+            invalidateCachedListing(for: path)
+            return
+        }
+        if let existing = listingCache.removeValue(forKey: path) {
+            listingCacheEntryCount -= existing.count
+            listingCacheOrder.removeAll { $0 == path }
+        }
+        listingCache[path] = entries
+        listingCacheOrder.append(path)
+        listingCacheEntryCount += entries.count
+        while listingCacheOrder.count > Self.listingCacheMaxFolders || listingCacheEntryCount > Self.listingCacheMaxEntries {
+            let oldest = listingCacheOrder.removeFirst()
+            if let removed = listingCache.removeValue(forKey: oldest) {
+                listingCacheEntryCount -= removed.count
+            }
+        }
+    }
+
+    private func invalidateCachedListing(for path: String) {
+        if let removed = listingCache.removeValue(forKey: path) {
+            listingCacheEntryCount -= removed.count
+            listingCacheOrder.removeAll { $0 == path }
+        }
+    }
+
+    private func clearListingCache() {
+        listingCache.removeAll()
+        listingCacheOrder.removeAll()
+        listingCacheEntryCount = 0
     }
 
     // MARK: - Init
@@ -857,7 +908,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                 || (domain == NSCocoaErrorDomain && code == NSFileReadNoPermissionError)
             let missing = (domain == NSPOSIXErrorDomain && code == Int(ENOENT))
                 || (domain == NSCocoaErrorDomain && code == NSFileReadNoSuchFileError)
-            return ListingOutcome(listing: nil, message: error.localizedDescription, denied: denied, missing: missing)
+            let notDirectory = domain == NSPOSIXErrorDomain && code == Int(ENOTDIR)
+            return ListingOutcome(
+                listing: nil,
+                message: error.localizedDescription,
+                denied: denied,
+                missing: missing,
+                notDirectory: notDirectory
+            )
         }
     }
 
@@ -876,6 +934,11 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         }
         let token = UUID()
         listingToken = token
+        var usedCache = false
+        if tab.entries.isEmpty, let cached = cachedListing(for: path) {
+            tab.entries = cached
+            usedCache = true
+        }
         tab.loading = true
         tab.pathError = nil
         tab.permissionError = false
@@ -895,7 +958,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                     if outcome.listing != nil || outcome.denied { break }
                 }
             }
-            await self?.applyListing(outcome, token: token, path: path, unavailableVolumeLink: volumeLink)
+            await self?.applyListing(outcome, token: token, path: path, unavailableVolumeLink: volumeLink, usedCache: usedCache)
         }
     }
 
@@ -908,12 +971,22 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         showToast("Waiting for the pinned folder’s drive to reconnect…")
     }
 
-    private func applyListing(_ outcome: ListingOutcome, token: UUID, path: String, unavailableVolumeLink: Bool) {
+    private func applyListing(
+        _ outcome: ListingOutcome,
+        token: UUID,
+        path: String,
+        unavailableVolumeLink: Bool,
+        usedCache: Bool
+    ) {
         guard token == listingToken, activeTab.location.readPath == path else { return }
         let tab = activeTab
         tab.loading = false
         if let listing = outcome.listing {
-            tab.entries = listing.entries
+            storeCachedListing(listing.entries, for: path)
+            let unchanged = usedCache && tab.pathError == nil && tab.entries == listing.entries
+            if !unchanged {
+                tab.entries = listing.entries
+            }
             tab.pathError = nil
             tab.permissionError = false
             let available = Set(listing.entries.map { $0.path })
@@ -921,7 +994,14 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             if let focused = tab.focusedPath, !available.contains(focused) {
                 tab.focusedPath = nil
             }
+            if unchanged && !tab.isSearching {
+                applyLaunchStateIfNeeded()
+                updateProgress()
+                statusBar.update(label: statusLabel(), view: tab.view, detailsOpen: preferences.detailsOpen)
+                return
+            }
         } else {
+            invalidateCachedListing(for: path)
             tab.entries = []
             tab.selected = []
             tab.focusedPath = nil
@@ -932,6 +1012,8 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
                     : "You don’t have permission to access this folder. Grant Full Disk Access if this is a protected location."
             } else if unavailableVolumeLink {
                 message = "The drive for this pinned folder isn’t available. Reconnect it and try again. The pin is still saved."
+            } else if outcome.notDirectory {
+                message = "“\(PathTools.basename(path))” is a file, not a folder."
             } else if outcome.missing {
                 message = "This folder can’t be found. It may have been moved or deleted."
             }
@@ -1028,15 +1110,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
             navigate(to: .fs(path: path))
             return
         }
+        // Avoid synchronous exists/stat I/O on the main thread (especially on SMB mounts);
+        // loadListing reports missing paths or ENOTDIR asynchronously.
         let resolved = URL(fileURLWithPath: path).standardizedFileURL.path
-        guard FileService.exists(resolved) else {
-            showToast("Can’t find “\(path)”. Check the spelling and try again.", isError: true)
-            return
-        }
-        if let info = FileService.statInfo(resolved), !info.isDirectory {
-            showToast("“\(PathTools.basename(resolved))” is a file, not a folder.", isError: true)
-            return
-        }
         navigate(to: .fs(path: resolved))
     }
 
@@ -1085,6 +1161,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
         case .network:
             refreshNetwork()
         default:
+            if let path = activeTab.location.readPath {
+                invalidateCachedListing(for: path)
+            }
             reloadActiveTab()
         }
     }
@@ -1105,6 +1184,7 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     private func volumesDidChange() {
+        clearListingCache()
         refreshSystemInfo()
         reloadActiveTab()
     }
@@ -1492,6 +1572,9 @@ final class BrowserWindowController: NSWindowController, NSWindowDelegate, NSMen
     }
 
     private func refreshOperationOrigin(_ origin: OperationOrigin, selection: [String]? = nil, rename: Bool = false) {
+        if let path = origin.location.readPath {
+            invalidateCachedListing(for: path)
+        }
         guard let tab = tabs.first(where: { $0.id == origin.tabID }), tab.location == origin.location else { return }
         if let selection {
             tab.selected = Set(selection)

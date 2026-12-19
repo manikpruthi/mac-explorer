@@ -420,8 +420,33 @@ final class SidebarView: ThemedView, NSOutlineViewDataSource, NSOutlineViewDeleg
                 }
             }
             guard !name.hasPrefix("."), (name as NSString).pathExtension.lowercased() != "app" else { continue }
+            let dType = Int32(item.pointee.d_type)
+            // Skip known non-directories without paying for an lstat round trip (big win on SMB).
+            switch dType {
+            case DT_REG, DT_FIFO, DT_CHR, DT_BLK, DT_SOCK:
+                continue
+            default:
+                break
+            }
             let fullPath = (path as NSString).appendingPathComponent(name)
-            guard let entry = FileService.entry(name: name, path: fullPath), entry.isDirectory else { continue }
+            let entry: FileEntry
+            if dType == DT_DIR {
+                let epoch = Date(timeIntervalSince1970: 0)
+                entry = FileEntry(
+                    name: name,
+                    path: fullPath,
+                    isDirectory: true,
+                    isSymlink: false,
+                    size: 0,
+                    modified: epoch,
+                    created: epoch,
+                    kind: .folder,
+                    hidden: false
+                )
+            } else {
+                guard let resolved = FileService.entry(name: name, path: fullPath), resolved.isDirectory else { continue }
+                entry = resolved
+            }
             let index = folders.firstIndex { name.localizedStandardCompare($0.name) == .orderedAscending }
                 ?? folders.count
             guard index < 60 else { continue }

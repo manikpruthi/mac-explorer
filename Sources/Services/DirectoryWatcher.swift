@@ -29,77 +29,130 @@ private final class WatcherContext: @unchecked Sendable {
     }
 }
 
-@MainActor
-final class DirectoryWatcher {
-    var onChange: (() -> Void)?
-
-    private let queue = DispatchQueue(label: "tools.macexplorer.directory-watcher", qos: .utility)
+/// Serialized exclusively on `DirectoryWatcher.queue` so stream setup/teardown
+/// (including `fileExists` and `FSEventStreamStart` on SMB mounts) never blocks the main thread.
+private final class StreamHolder: @unchecked Sendable {
+    let queue: DispatchQueue
     private var stream: FSEventStreamRef?
-    private var watchedPath: String?
-    private var pendingChange: DispatchWorkItem?
+    private var activePath: String?
+    private var generation: UInt64 = 0
 
-    func watch(path: String) {
-        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
-        if watchedPath == standardized, stream != nil { return }
-        stop()
-        guard FileManager.default.fileExists(atPath: standardized) else { return }
-        watchedPath = standardized
-
-        let box = WatcherContext(watchedPath: standardized, watcher: self)
-        var context = FSEventStreamContext(
-            version: 0,
-            info: Unmanaged.passUnretained(box).toOpaque(),
-            retain: watcherContextRetain,
-            release: watcherContextRelease,
-            copyDescription: nil
-        )
-        // Directory-level events only (no kFSEventStreamCreateFlagFileEvents): the listing
-        // only changes when the watched directory itself changes, and per-file events from
-        // the whole subtree (e.g. a build under ~) would otherwise flood the app.
-        let flags = UInt32(kFSEventStreamCreateFlagUseCFTypes)
-            | UInt32(kFSEventStreamCreateFlagWatchRoot)
-            | UInt32(kFSEventStreamCreateFlagNoDefer)
-        guard let stream = FSEventStreamCreate(
-            kCFAllocatorDefault,
-            directoryWatcherCallback,
-            &context,
-            [standardized] as CFArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
-            0.2,
-            flags
-        ) else {
-            watchedPath = nil
-            return
-        }
-        FSEventStreamSetDispatchQueue(stream, queue)
-        guard FSEventStreamStart(stream) else {
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-            watchedPath = nil
-            return
-        }
-        self.stream = stream
+    init(queue: DispatchQueue) {
+        self.queue = queue
     }
 
-    func stop() {
-        pendingChange?.cancel()
-        pendingChange = nil
+    func requestWatch(path: String, watcher: DirectoryWatcher) {
+        let gen = nextGeneration()
+        queue.async { [weak self, weak watcher] in
+            guard let self, self.isCurrent(gen) else { return }
+            if self.activePath == path, self.stream != nil { return }
+            self.tearDownOnQueue()
+            guard let watcher, FileManager.default.fileExists(atPath: path) else { return }
+            guard self.isCurrent(gen) else { return }
+
+            let box = WatcherContext(watchedPath: path, watcher: watcher)
+            var context = FSEventStreamContext(
+                version: 0,
+                info: Unmanaged.passUnretained(box).toOpaque(),
+                retain: watcherContextRetain,
+                release: watcherContextRelease,
+                copyDescription: nil
+            )
+            // Directory-level events only (no kFSEventStreamCreateFlagFileEvents): the listing
+            // only changes when the watched directory itself changes, and per-file events from
+            // the whole subtree (e.g. a build under ~) would otherwise flood the app.
+            let flags = UInt32(kFSEventStreamCreateFlagUseCFTypes)
+                | UInt32(kFSEventStreamCreateFlagWatchRoot)
+                | UInt32(kFSEventStreamCreateFlagNoDefer)
+            guard let created = FSEventStreamCreate(
+                kCFAllocatorDefault,
+                directoryWatcherCallback,
+                &context,
+                [path] as CFArray,
+                FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+                0.2,
+                flags
+            ) else {
+                return
+            }
+            FSEventStreamSetDispatchQueue(created, self.queue)
+            guard FSEventStreamStart(created) else {
+                FSEventStreamInvalidate(created)
+                FSEventStreamRelease(created)
+                return
+            }
+            if self.isCurrent(gen) {
+                self.stream = created
+                self.activePath = path
+            } else {
+                FSEventStreamStop(created)
+                FSEventStreamInvalidate(created)
+                FSEventStreamRelease(created)
+            }
+        }
+    }
+
+    func requestStop() {
+        _ = nextGeneration()
+        queue.async { [weak self] in
+            self?.tearDownOnQueue()
+        }
+    }
+
+    private let generationLock = NSLock()
+
+    private func nextGeneration() -> UInt64 {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        generation &+= 1
+        return generation
+    }
+
+    private func isCurrent(_ gen: UInt64) -> Bool {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return generation == gen
+    }
+
+    private func tearDownOnQueue() {
         if let stream {
             FSEventStreamStop(stream)
             FSEventStreamInvalidate(stream)
             FSEventStreamRelease(stream)
         }
         stream = nil
+        activePath = nil
+    }
+}
+
+@MainActor
+final class DirectoryWatcher {
+    var onChange: (() -> Void)?
+
+    private let holder = StreamHolder(queue: DispatchQueue(label: "tools.macexplorer.directory-watcher", qos: .utility))
+    private var watchedPath: String?
+    private var pendingChange: DispatchWorkItem?
+
+    func watch(path: String) {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        if watchedPath == standardized { return }
+        pendingChange?.cancel()
+        pendingChange = nil
+        watchedPath = standardized
+        holder.requestWatch(path: standardized, watcher: self)
+    }
+
+    func stop() {
+        pendingChange?.cancel()
+        pendingChange = nil
+        guard watchedPath != nil else { return }
         watchedPath = nil
+        holder.requestStop()
     }
 
     isolated deinit {
         pendingChange?.cancel()
-        if let stream {
-            FSEventStreamStop(stream)
-            FSEventStreamInvalidate(stream)
-            FSEventStreamRelease(stream)
-        }
+        holder.requestStop()
     }
 
     fileprivate func scheduleChange(for path: String) {
