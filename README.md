@@ -181,9 +181,9 @@ seven days. Verify the checksums in `SHA256SUMS.txt`, mount the DMG (or extract 
 **Mac Explorer.app** into **Applications**, and on first launch right-click **Mac Explorer.app → Open**
 (the app is ad-hoc signed and not notarized). See [docs/releasing.md](docs/releasing.md).
 
-### Prebuilt DMG in repo (legacy universal snapshot)
+### Prebuilt DMG (GitHub Releases)
 
-1. Open `release/Mac-Explorer-1.9.1.dmg` (or build a fresh `arm64` DMG with `./package.sh`).
+1. Download `Mac-Explorer-1.9.1-macos-arm64.dmg` (or `.zip`) from the [latest GitHub Release](https://github.com/manikpruthi/mac-explorer/releases/latest), or build a fresh `arm64` DMG with `./package.sh`.
 2. Double-click the DMG to mount it.
 3. Drag **Mac Explorer.app** onto the **Applications** shortcut in the window.
 4. Open **Applications**, then **right-click Mac Explorer.app → Open** and confirm

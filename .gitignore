@@ -2,11 +2,10 @@
 build/
 DerivedData/
 
-# Stray archives outside release/ (release artifacts are committed for easy install)
+# Packaged release artifacts (published via GitHub Releases, not committed)
+release/
 *.dmg
 *.zip
-!release/*.dmg
-!release/*.zip
 
 # Xcode user state
 *.xcuserdata/
